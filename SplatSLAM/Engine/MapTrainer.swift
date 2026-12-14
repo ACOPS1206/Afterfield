@@ -1728,7 +1728,7 @@ final class MapTrainer {
                 buffer.waitUntilCompleted()
                 guard buffer.status == .completed else { return failure }
                 if addDetail {
-                    // Each iteration zeroes this cursor, even when this frame has no high-resolution copy.
+                    // The cursor starts at the current count, including when no high-resolution crop is available.
                     count = max(count, min(map.capacity, Int(raster.counts.contents().load(
                         fromByteOffset: Int(SP_COUNT_APPEND) * 4, as: UInt32.self))))
                 }

@@ -852,6 +852,11 @@ static inline float3 sp_hr_rgb(texture2d<float, access::read> hY, texture2d<floa
 // alpha, checked against the keyframe's LiDAR) gets a small Gaussian (sigma = scale x HR pixel footprint,
 // flattened along the rendered normal, colour = what the photo needs, opacity opacityLogit), at most one per
 // detail voxel (level SP_DETAIL_LEVEL in the voxel hash) and at most maxSeeds per pass.
+inline uint2 sp_detail_depth_pixel(texture2d<float, access::read> depthMap, uint2 pixel, float scale) {
+    return uint2(min((float(pixel.x) + 0.5f) * scale, float(depthMap.get_width() - 1u)),
+                 min((float(pixel.y) + 0.5f) * scale, float(depthMap.get_height() - 1u)));
+}
+
 // A hole seed needs a complete, locally continuous LiDAR neighborhood. Avoid depth edges where
 // foreground and background measurements can fall into the same training-resolution pixel.
 inline bool sp_detail_hole_depth(texture2d<float, access::read> depthMap, uint2 p, float d, float minDepth) {
@@ -903,8 +908,7 @@ kernel void detail_seeds(device const float4* renderColor        [[buffer(0)]],
                     if (dp.fillHoles == 0u || dp.numViews < 2u || c.w >= 0.55f) continue;
                     float score = 0.3f * (1.0f - c.w);
                     if (score <= best) continue;
-                    uint2 dq = min(uint2((float2(hp) + 0.5f) * dp.depthScale),
-                                   uint2(depthMap.get_width() - 1u, depthMap.get_height() - 1u));
+                    uint2 dq = sp_detail_depth_pixel(depthMap, hp, dp.depthScale);
                     if (!sp_detail_hole_depth(depthMap, dq, depthMap.read(dq).r, dp.minDepth)) continue;
                     best = score;
                     bp = uint2(x, y);
@@ -927,8 +931,7 @@ kernel void detail_seeds(device const float4* renderColor        [[buffer(0)]],
             float a = renderColor[pix].w;
             float d = renderDepth[pix] / max(a, 1.0e-4f);
             uint2 hp = uint2(bp.x + dp.cropOrigin.x, bp.y + dp.cropOrigin.y);
-            uint2 dq = uint2(min((float(hp.x) + 0.5f) * dp.depthScale, float(depthMap.get_width() - 1u)),
-                             min((float(hp.y) + 0.5f) * dp.depthScale, float(depthMap.get_height() - 1u)));
+            uint2 dq = sp_detail_depth_pixel(depthMap, hp, dp.depthScale);
             float ld = depthMap.read(dq).r;
             bool hole = a < 0.55f;
             if (hole) d = ld;
@@ -952,8 +955,7 @@ kernel void detail_seeds(device const float4* renderColor        [[buffer(0)]],
                     int ui = int(floor(Kv.x * q.x / q.z + Kv.z + 0.5f)), vi = int(floor(Kv.y * q.y / q.z + Kv.w + 0.5f));
                     int hw = int(vY[v].get_width()), hh = int(vY[v].get_height());
                     if (ui < 1 || vi < 1 || ui >= hw - 1 || vi >= hh - 1) continue;
-                    uint2 dq2 = uint2(min((float(ui) + 0.5f) * dp.viewDepthScale, float(vD[v].get_width() - 1u)),
-                                      min((float(vi) + 0.5f) * dp.viewDepthScale, float(vD[v].get_height() - 1u)));
+                    uint2 dq2 = sp_detail_depth_pixel(vD[v], uint2(uint(ui), uint(vi)), dp.viewDepthScale);
                     float vd = vD[v].read(dq2).r;
                     if (!(vd > 0.0f) || fabs(vd - q.z) > 0.03f + (hole ? 0.015f : 0.03f) * q.z) continue;
                     float3 lo = float3(1.0e9f), hi = float3(-1.0e9f);
