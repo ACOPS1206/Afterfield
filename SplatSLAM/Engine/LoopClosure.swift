@@ -298,17 +298,32 @@ enum LoopPoseGraph {
                     }
                 }
                 // A += J^T Info J, b -= J^T Info r
-                var infoJ: [[Double]] = []
-                for (_, col) in cols {
-                    infoJ.append((0..<6).map { r in (0..<6).reduce(0) { $0 + e.info[r * 6 + $1] * col[$1] } })
+                func applyInfo(_ vector: [Double]) -> [Double] {
+                    var result = [Double](repeating: 0, count: 6)
+                    for row in 0..<6 {
+                        var sum: Double = 0
+                        for k in 0..<6 {
+                            let index = row * 6 + k
+                            let product: Double = e.info[index] * vector[k]
+                            sum += product
+                        }
+                        result[row] = sum
+                    }
+                    return result
                 }
-                let infoR = (0..<6).map { r in (0..<6).reduce(0) { $0 + e.info[r * 6 + $1] * r0[$1] } }
-                for (a, (ia, colA)) in cols.enumerated() {
-                    _ = a
-                    b[ia] -= (0..<6).reduce(0) { $0 + colA[$1] * infoR[$1] }
+                func dot6(_ lhs: [Double], _ rhs: [Double]) -> Double {
+                    var sum: Double = 0
+                    for k in 0..<6 {
+                        sum += lhs[k] * rhs[k]
+                    }
+                    return sum
+                }
+                let infoJ: [[Double]] = cols.map { applyInfo($0.1) }
+                let infoR: [Double] = applyInfo(r0)
+                for (ia, colA) in cols {
+                    b[ia] -= dot6(colA, infoR)
                     for (bIdx, (ib, _)) in cols.enumerated() {
-                        let ij = infoJ[bIdx]
-                        A[ia * m + ib] += (0..<6).reduce(0) { $0 + colA[$1] * ij[$1] }
+                        A[ia * m + ib] += dot6(colA, infoJ[bIdx])
                     }
                 }
             }
