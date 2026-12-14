@@ -596,7 +596,7 @@ struct TrainerStats {
     var depthL1: Float = 0
     var depthCovered: Float = 0      // geometric error where the map exists (normalised depth vs LiDAR)
     var coverage: Float = 0          // mean alpha of the training render
-    var selfTest = "自检中…"
+    var selfTest = "GPU checks have not run."
     var selfTestPassed = false
     var benchmark = ""
     var profile = ""

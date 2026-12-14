@@ -57,13 +57,23 @@ struct ContentView: View {
         canEcho && engine.stats.tracking == "正常" && unavailable == nil
     }
     private var scanEnabled: Bool {
-        !pendingReview && !resetting && (engine.isMapping || (unavailable == nil && engine.stats.tracking == "正常"))
+        !pendingReview && !resetting && (engine.isMapping || (unavailable == nil && engine.scanReady))
     }
+
+    private var canSelectLens: Bool {
+        !hasMap && !pendingReview && !resetting && !engine.isMapping && cameraVisible &&
+            cameraPermission == .authorized && engine.supportsUltraWide
+    }
+
 
     var body: some View {
         ZStack {
             fieldInk.ignoresSafeArea()
             MetalARView(engine: engine).ignoresSafeArea()
+            if let session = engine.ultraWidePreviewSession {
+                UltraWidePreview(session: session).ignoresSafeArea()
+                    .accessibilityHidden(true)
+            }
             if controlsVisible {
                 if !canReview && unavailable == nil && engine.mode != .splat {
                     ViewfinderMarks().allowsHitTesting(false).accessibilityHidden(true)
@@ -77,8 +87,8 @@ struct ContentView: View {
                 }
                     .accessibilityElement(children: .ignore)
                     .accessibilityAddTraits(.isButton)
-                    .accessibilityLabel(viewfinderLabel)
-                    .accessibilityHint(viewfinderHint)
+                    .accessibilityLabel(LocalizedStringKey(viewfinderLabel))
+                    .accessibilityHint(LocalizedStringKey(viewfinderHint))
                     .accessibilityAction { activateViewfinder(in: viewport.size) }
                     .accessibilityAction(named: Text(controlsVisible ? "Hide controls" : "Show controls")) {
                         setControls(!controlsVisible)
@@ -93,7 +103,7 @@ struct ContentView: View {
             TimelineView(.periodic(from: .now, by: 0.25)) { _ in
                 if let hint = engine.riftHint {
                     VStack {
-                        Text(hint)
+                        Text(LocalizedStringKey(hint))
                             .font(.footnote.weight(.medium))
                             .foregroundStyle(.white.opacity(0.92))
                             .padding(.horizontal, 14).padding(.vertical, 8)
@@ -153,7 +163,7 @@ struct ContentView: View {
         .alert("Afterfield", isPresented: Binding(get: { notice != nil }, set: { if !$0 { notice = nil } })) {
             Button("OK") { notice = nil }
         } message: {
-            Text(notice ?? "")
+            Text(LocalizedStringKey(notice ?? ""))
         }
         .onChange(of: reduceMotion, initial: true) { _, value in
             releaseAccessibleVortex()
@@ -181,7 +191,7 @@ struct ContentView: View {
         }
         .onChange(of: engine.echoMessage) { _, message in
             if canEcho, let message, UIAccessibility.isVoiceOverRunning {
-                UIAccessibility.post(notification: .announcement, argument: message)
+                UIAccessibility.post(notification: .announcement, argument: AppLanguage.text(message))
             }
         }
         .onChange(of: interactiveSpatialMode) { _, mode in
@@ -205,10 +215,10 @@ struct ContentView: View {
         }
         .onChange(of: engine.errorMessage, initial: true) { _, error in
             guard let error else { return }
-            if !ARSessionController.isSupported || error.contains("LiDAR") || error.contains("Metal") || error.contains("渲染管线") {
+            if error == "The 3D renderer is unavailable on this device." || !ARSessionController.isSupported {
                 cameraFault = "The 3D renderer is unavailable on this device."
             } else {
-                notice = error == "导出失败" ? "The 3D model could not be exported." : error
+                notice = error
             }
             engine.errorMessage = nil
         }
@@ -312,14 +322,14 @@ struct ContentView: View {
                     }
                     .accessibilityLabel("Elapsed scan time")
                 } else if canReview {
-                    Text("\(engine.stats.gaussians.formatted()) SPLATS")
+                    Text("\(engine.stats.gaussians) splats")
                 }
             }
             .font(.system(size: 10, weight: .semibold, design: .monospaced))
             .tracking(1.35).monospacedDigit()
 
             if !engine.isMapping && !drivingView {
-                Text(headline)
+                Text(LocalizedStringKey(headline))
                     .font(.system(size: 38, weight: .semibold, design: .default))
                     .tracking(-1.6)
                     .lineLimit(2).minimumScaleFactor(0.72)
@@ -329,12 +339,12 @@ struct ContentView: View {
                 HStack(spacing: 9) {
                     Image(systemName: "dot.radiowaves.left.and.right").foregroundStyle(fieldLime)
                         .accessibilityHidden(true)
-                    Text(engine.echoMessage ?? "Tap a surface to check its coverage.")
+                    Text(LocalizedStringKey(engine.echoMessage ?? "Tap a surface to check its coverage."))
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .font(.subheadline.weight(.medium))
             } else if engine.workspace != .play {
-                Text(spatialGuidance ?? guidance)
+                Text(LocalizedStringKey(spatialGuidance ?? guidance))
                     .font(.subheadline)
                     .foregroundStyle(.white.opacity(0.82))
                     .fixedSize(horizontal: false, vertical: true)
@@ -360,6 +370,18 @@ struct ContentView: View {
                 }
             }
 
+            if canSelectLens {
+                HStack(spacing: 4) {
+                    lensButton(.ultraWide, label: "0.5×", accessibility: "Ultra-wide camera")
+                    lensButton(.wide, label: "1×", accessibility: "Wide camera")
+                }
+                .padding(4)
+                .background(.black.opacity(0.56), in: Capsule())
+                .disabled(engine.switchingLens)
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel("Camera lens")
+            }
+
             HStack(spacing: 9) {
                 if canReview && (drivingView || refiningScene) {
                     Spacer(minLength: 0)
@@ -376,6 +398,11 @@ struct ContentView: View {
                         minorLabel(engine.mode.isFree ? (engine.walking ? "Orbit" : "Walk") : "3D view",
                                    icon: engine.mode.isFree ? (engine.walking ? "rotate.3d" : "figure.walk") : "cube")
                     }
+                } else if engine.isUltraWidePreview && engine.scanLens == .ultraWide {
+                    Button { engine.selectScanLens(.wide) } label: {
+                        majorLabel("Use 1× to scan", icon: "camera")
+                    }
+                    .disabled(engine.switchingLens)
                 } else if permissionBlocked {
                     Button {
                         if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
@@ -409,6 +436,19 @@ struct ContentView: View {
             .padding(.top, 4)
         }
         .buttonStyle(.plain)
+    }
+
+    private func lensButton(_ lens: ScanLens, label: String, accessibility: LocalizedStringKey) -> some View {
+        let selected = engine.scanLens == lens
+        return Button { engine.selectScanLens(lens) } label: {
+            Text(verbatim: label)
+                .font(.subheadline.monospacedDigit().weight(.semibold))
+                .frame(minWidth: 48, minHeight: 44)
+                .foregroundStyle(selected ? fieldInk : .white)
+                .background(selected ? fieldLime : .clear, in: Capsule())
+        }
+        .accessibilityLabel(accessibility)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     @ViewBuilder
@@ -449,7 +489,7 @@ struct ContentView: View {
         }
     }
 
-    private func refinementVersion(_ title: String, refined: Bool) -> some View {
+    private func refinementVersion(_ title: LocalizedStringKey, refined: Bool) -> some View {
         let selected = engine.showingRefinedScene == refined
         return Button { engine.showRefinementVersion(refined: refined) } label: {
             Text(title)
@@ -476,7 +516,7 @@ struct ContentView: View {
         .background(.black.opacity(0.56), in: Capsule())
     }
 
-    private func workspaceButton(_ panel: SceneWorkspace, _ title: String, _ icon: String) -> some View {
+    private func workspaceButton(_ panel: SceneWorkspace, _ title: LocalizedStringKey, _ icon: String) -> some View {
         let selected = engine.workspace == panel
         return Button {
             engine.selectWorkspace(selected ? .scene : panel)
@@ -546,6 +586,7 @@ struct ContentView: View {
 
     private var headline: String {
         if canReview { return engine.walking && engine.mode.isFree ? "Walk the scene." : "Scene captured." }
+        if engine.isUltraWidePreview && engine.scanLens == .ultraWide { return "Ultra-wide preview." }
         if unavailable != nil { return "Camera unavailable." }
         if pendingReview { return "Finishing scan." }
         return "Frame your scene."
@@ -559,6 +600,11 @@ struct ContentView: View {
                 "Drag to orbit. Use two fingers to move, zoom or twist."
         }
         if let unavailable { return unavailable }
+        if engine.switchingLens { return "Switching cameras…" }
+        if engine.isUltraWidePreview { return "LiDAR scanning uses the 1× camera on this device." }
+        if engine.scanLens == .ultraWide && !engine.scanReady && engine.stats.tracking == "正常" {
+            return "Waiting for LiDAR depth…"
+        }
         if pendingReview { return "Preparing the Gaussian view." }
         switch engine.stats.tracking {
         case "正常":
@@ -576,7 +622,7 @@ struct ContentView: View {
         }
     }
 
-    private func majorLabel(_ title: String, icon: String) -> some View {
+    private func majorLabel(_ title: LocalizedStringKey, icon: String) -> some View {
         HStack(spacing: 9) {
             Image(systemName: icon).font(.system(size: 12, weight: .bold))
             Text(title).font(.system(.subheadline, design: .default, weight: .semibold))
@@ -586,7 +632,7 @@ struct ContentView: View {
         .foregroundStyle(fieldInk).background(fieldLime, in: Capsule())
     }
 
-    private func minorLabel(_ title: String, icon: String) -> some View {
+    private func minorLabel(_ title: LocalizedStringKey, icon: String) -> some View {
         Label(title, systemImage: icon)
             .font(.system(.subheadline, design: .default, weight: .semibold))
             .lineLimit(1).minimumScaleFactor(0.8).padding(.horizontal, engine.isMapping ? 10 : 13).frame(minHeight: 46)

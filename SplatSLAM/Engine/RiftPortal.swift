@@ -31,11 +31,11 @@ final class RiftPortal {
 
     var hint: String {
         switch phase {
-        case .placing: return "正在生成丛林…"
-        case .opening, .open: return jungle == nil ? "正在生成丛林…" : "捏合后松开，进入丛林 · 两指张开关闭"
-        case .entering: return "进入中…"
-        case .inside: return "四处走走看看 · 捏合后松开回到现实"
-        case .leaving, .closing: return "回到现实…"
+        case .placing: return "Generating jungle…"
+        case .opening, .open: return jungle == nil ? "Generating jungle…" : "Pinch and release to enter the jungle. Spread two fingers to close."
+        case .entering: return "Entering…"
+        case .inside: return "Walk around. Pinch and release to return."
+        case .leaving, .closing: return "Returning to reality…"
         }
     }
 

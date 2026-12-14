@@ -3,6 +3,10 @@ import ARKit
 import AVFoundation
 import simd
 
+enum ScanLens: Equatable {
+    case wide, ultraWide
+}
+
 struct CaptureCounts {
     var depthRequests = 0
     var depthReturned = 0
@@ -42,6 +46,11 @@ final class ARSessionController: NSObject, ARSessionDelegate {
     }
     private var pendingEcho: PendingEcho?
     let trackingText = Locked<String>("启动中")
+    let scanReady = Locked(false)
+    let depthUnavailable = Locked(false)
+    private var scanLens: ScanLens = .wide
+    private var missingDepthSince: TimeInterval?
+    private var acceptFramesAfter: TimeInterval = 0
     /// v5: due keyframes postponed because the frame's predicted motion blur was too large
     let blurSkipped = Locked<Int>(0)
 
@@ -70,22 +79,31 @@ final class ARSessionController: NSObject, ARSessionDelegate {
             ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth)
     }
 
+    private static let formats = ARWorldTrackingConfiguration.supportedVideoFormats
+
+    static var supportsUltraWideScan: Bool {
+        formats.contains { $0.captureDeviceType == .builtInUltraWideCamera && $0.captureDevicePosition == .back }
+    }
+
     private func makeConfiguration() -> ARWorldTrackingConfiguration {
         let config = ARWorldTrackingConfiguration()
         var semantics: ARConfiguration.FrameSemantics = []
         if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) { semantics.insert(.sceneDepth) }
         if settings.get().useSmoothedDepth && ARWorldTrackingConfiguration.supportsFrameSemantics(.smoothedSceneDepth) { semantics.insert(.smoothedSceneDepth) }
         config.frameSemantics = semantics
-        // Select a 60 Hz 4:3 video stream calibrated to LiDAR.
+
+        let defaultFormat = config.videoFormat
+        let device = scanLens == .ultraWide ? AVCaptureDevice.DeviceType.builtInUltraWideCamera : defaultFormat.captureDeviceType
+        let formats = Self.formats.filter { $0.captureDeviceType == device && $0.captureDevicePosition == .back }
         func fitsLiveScan(_ format: ARConfiguration.VideoFormat) -> Bool {
             let size = format.imageResolution
             return format.framesPerSecond == 60 && size.width <= 2048 && size.height > 0 &&
                 abs(size.width / size.height - 4.0 / 3.0) < 0.01
         }
-        if !fitsLiveScan(config.videoFormat),
-                  let format = ARWorldTrackingConfiguration.supportedVideoFormats.filter(fitsLiveScan)
-                      .max(by: { $0.imageResolution.width < $1.imageResolution.width }) {
-            config.videoFormat = format
+        if defaultFormat.captureDeviceType != device || !fitsLiveScan(defaultFormat) {
+            if let format = formats.filter(fitsLiveScan).max(by: { $0.imageResolution.width < $1.imageResolution.width }) ?? formats.first {
+                config.videoFormat = format
+            }
         }
         config.worldAlignment = .gravity
         config.planeDetection = []
@@ -94,19 +112,47 @@ final class ARSessionController: NSObject, ARSessionDelegate {
     }
 
     func run() {
-        session.run(makeConfiguration(), options: [.resetTracking, .removeExistingAnchors])
+        runSession(options: [.resetTracking, .removeExistingAnchors])
+    }
+
+    func selectLens(_ lens: ScanLens) {
+        scanLens = lens
+        run()
+    }
+
+    func selectLensIfNeeded(_ lens: ScanLens) {
+        if scanLens == lens { resume() } else { selectLens(lens) }
     }
 
     func depthPreferenceChanged() {
-        session.run(makeConfiguration())
+        runSession()
     }
 
     func resume() {
-        session.run(makeConfiguration())
+        runSession()
     }
 
     func pause() {
         session.pause()
+        scanReady.set(false)
+    }
+
+    private func runSession(options: ARSession.RunOptions = []) {
+        let config = makeConfiguration()
+        queue.sync {
+            self.scanReady.set(false)
+            self.depthUnavailable.set(false)
+            self.missingDepthSince = nil
+            self.acceptFramesAfter = self.session.currentFrame?.timestamp ?? 0
+            if options.contains(.resetTracking) {
+                self.trackingText.set("启动中")
+                self.prevTransform = nil
+                self.lastKFTransform = nil
+                self.lastKFTime = -1
+                self.dueSince = -1
+            }
+        }
+        session.run(config, options: options)
     }
 
     func clearKeyframeAnchors() {
@@ -126,7 +172,8 @@ final class ARSessionController: NSObject, ARSessionDelegate {
     /// Locks exposure and white balance so all keyframes share one photometric response.
     /// Shorten a long shutter only as far as the available ISO can preserve the metered brightness.
     func setExposureLocked(_ locked: Bool, maxExposureMs: Float = 0) {
-        guard let device = ARWorldTrackingConfiguration.configurableCaptureDeviceForPrimaryCamera else { return }
+        guard let device = ARWorldTrackingConfiguration.configurableCaptureDeviceForPrimaryCamera,
+              scanLens == .wide || device.deviceType == .builtInUltraWideCamera else { return }
         do {
             try device.lockForConfiguration()
             if locked {
@@ -159,8 +206,27 @@ final class ARSessionController: NSObject, ARSessionDelegate {
     // MARK: ARSessionDelegate
 
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
-        guard mapping.get() else { return }
+        guard frame.timestamp > acceptFramesAfter else { return }
         let camera = frame.camera
+        let cfg = settings.get()
+        let smoothed = cfg.useSmoothedDepth ? frame.smoothedSceneDepth : nil
+        let depthData = smoothed ?? frame.sceneDepth
+        if case .normal = camera.trackingState {
+            let ready = depthData?.confidenceMap != nil
+            if ready != scanReady.get() { scanReady.set(ready) }
+            if ready {
+                missingDepthSince = nil
+                if depthUnavailable.get() { depthUnavailable.set(false) }
+            } else {
+                let since = missingDepthSince ?? frame.timestamp
+                missingDepthSince = since
+                if frame.timestamp - since >= 3 && !depthUnavailable.get() { depthUnavailable.set(true) }
+            }
+        } else {
+            if scanReady.get() { scanReady.set(false) }
+            missingDepthSince = nil
+        }
+        guard mapping.get() else { return }
         let T = camera.transform
         let t = frame.timestamp
         var angularSpeed: Float = 0
@@ -184,9 +250,6 @@ final class ARSessionController: NSObject, ARSessionDelegate {
                 $0.trackingFrames += 1
             }
         }
-        let cfg = settings.get()
-        let smoothed = cfg.useSmoothedDepth ? frame.smoothedSceneDepth : nil
-        let depthData = smoothed ?? frame.sceneDepth
         guard let depth = depthData, let confidence = depth.confidenceMap else { return }
         if angularSpeed > cfg.kfMaxAngularSpeed || linearSpeed > cfg.kfMaxLinearSpeed { return }
         if let last = lastKFTransform {
@@ -385,10 +448,12 @@ final class ARSessionController: NSObject, ARSessionDelegate {
     }
 
     func session(_ session: ARSession, didFailWithError error: Error) {
+        scanReady.set(false)
         trackingText.set("AR 错误: \(error.localizedDescription)")
     }
 
     func sessionWasInterrupted(_ session: ARSession) {
+        scanReady.set(false)
         trackingText.set("会话中断")
     }
 

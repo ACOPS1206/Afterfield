@@ -9,7 +9,7 @@ struct SpatialEditorControls: View {
             if lighting {
                 Picker("Lighting", selection: $editor.lighting) {
                     ForEach(SceneLighting.allCases) { preset in
-                        Text(preset.title).tag(preset)
+                        Text(LocalizedStringKey(preset.title)).tag(preset)
                     }
                 }
                 .pickerStyle(.segmented)
@@ -61,7 +61,7 @@ struct SpatialEditorControls: View {
                 }
             }
             if let status = editor.status, !lighting || editor.lighting == .torch {
-                Text(status).foregroundStyle(.secondary)
+                Text(LocalizedStringKey(status)).foregroundStyle(.secondary)
             } else if !lighting {
                 Text(editor.moveEnabled ? "Drag to move. Twist two fingers to rotate." : "Tap an object to select it.")
                     .foregroundStyle(.secondary)
@@ -72,7 +72,7 @@ struct SpatialEditorControls: View {
         .background(.black.opacity(0.58), in: RoundedRectangle(cornerRadius: 16))
     }
 
-    private func tool(_ name: String, icon: String, active: Bool = false, action: @escaping () -> Void) -> some View {
+    private func tool(_ name: LocalizedStringKey, icon: String, active: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             VStack(spacing: 4) {
                 Image(systemName: icon).font(.system(size: 16, weight: .semibold))
@@ -138,7 +138,7 @@ struct PlaygroundControls: View {
                 }
             } else {
                 if mapping { scanButton.font(.footnote.weight(.semibold)).foregroundStyle(.tint) }
-                Text(session.message ?? "Tap a scanned surface to drop the car.")
+                Text(LocalizedStringKey(session.message ?? "Tap a scanned surface to drop the car."))
                     .font(.subheadline)
             }
         }

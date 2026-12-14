@@ -2,6 +2,7 @@ import Foundation
 import SwiftUI
 import MetalKit
 import ARKit
+import AVFoundation
 
 struct EngineStats {
     var tracking = "—"
@@ -19,7 +20,7 @@ struct EngineStats {
     var depthCovered: Float = 0
     var coverage: Float = 0
     var lidarValid: Float = 0
-    var selfTest = "自检中…"
+    var selfTest = "GPU checks have not run."
     var selfTestPassed = false
     var benchmark = ""
     var lastProfile = ""          // last stage-by-stage timing (startup benchmark or last pause)
@@ -86,6 +87,18 @@ enum SceneWorkspace: Equatable {
 final class SLAMEngine: ObservableObject {
     @Published var stats = EngineStats()
     @Published var isMapping = false
+    @Published private(set) var scanReady = false
+    @Published private(set) var scanLens: ScanLens = .wide
+    @Published private(set) var switchingLens = false
+    @Published private(set) var ultraWidePreviewSession: AVCaptureSession?
+    private var ultraWidePreview: UltraWidePreviewCapture?
+    private var previewOnlyUltraWide = false
+
+    var supportsUltraWide: Bool {
+        ARSessionController.supportsUltraWideScan || UltraWidePreviewCapture.device != nil
+    }
+
+    var isUltraWidePreview: Bool { ultraWidePreview != nil }
     @Published private(set) var isShowcasePlaying = false
     @Published var mode: DisplayMode = .camera {
         didSet {
@@ -225,11 +238,11 @@ final class SLAMEngine: ObservableObject {
         currentSettings = s
         viewState.mode = mode
         guard ARSessionController.isSupported else {
-            errorMessage = "需要带 LiDAR 的设备（iPhone 12 Pro 及以后的 Pro 机型 / iPad Pro）。"
+            errorMessage = "A LiDAR-equipped iPhone or iPad is required."
             return
         }
         guard let ctx = MetalContext() else {
-            errorMessage = "需要支持 Metal 3 的 GPU（A14 及以上）。"
+            errorMessage = "The 3D renderer is unavailable on this device."
             return
         }
         self.ctx = ctx
@@ -269,11 +282,68 @@ final class SLAMEngine: ObservableObject {
             r.driftCorrection = trainer.driftForDisplay    // v9: render the map in its track-before-map frame
             view.delegate = r
         } else {
-            errorMessage = "渲染管线创建失败"
+            errorMessage = "The 3D renderer is unavailable on this device."
         }
     }
 
     // MARK: actions
+
+    func selectScanLens(_ lens: ScanLens) {
+        guard activeScene, !isMapping, !switchingLens, lens != scanLens, mode == .camera,
+              let ar, let trainer, trainer.map.count == 0,
+              AVCaptureDevice.authorizationStatus(for: .video) == .authorized else { return }
+        if lens == .wide && isUltraWidePreview {
+            stopUltraWidePreview()
+            return
+        }
+        if lens == .ultraWide {
+            if previewOnlyUltraWide || !ARSessionController.supportsUltraWideScan {
+                startUltraWidePreview()
+                return
+            }
+        }
+        scanReady = false
+        scanLens = lens
+        ar.selectLens(lens)
+    }
+
+    private func startUltraWidePreview() {
+        guard let ar, UltraWidePreviewCapture.device != nil else {
+            errorMessage = "The ultra-wide camera is unavailable."
+            return
+        }
+        let capture = UltraWidePreviewCapture()
+        ultraWidePreview = capture
+        switchingLens = true
+        scanReady = false
+        ar.pause()
+        metalView?.isPaused = true
+        scanLens = .ultraWide
+        capture.start { [weak self, weak capture] running in
+            guard let self, let capture, self.ultraWidePreview === capture, self.scanLens == .ultraWide else { return }
+            if running {
+                self.ultraWidePreviewSession = capture.session
+                self.switchingLens = false
+            } else {
+                self.stopUltraWidePreview()
+                self.errorMessage = "The ultra-wide camera could not be opened."
+            }
+        }
+    }
+
+    private func stopUltraWidePreview() {
+        guard let capture = ultraWidePreview, scanLens == .ultraWide else { return }
+        switchingLens = true
+        scanLens = .wide
+        ultraWidePreviewSession = nil
+        capture.stop { [weak self, weak capture] in
+            guard let self, let capture, self.ultraWidePreview === capture else { return }
+            self.ultraWidePreview = nil
+            self.metalView?.isPaused = false
+            if self.activeScene { self.ar?.selectLens(.wide) }
+            self.switchingLens = false
+        }
+    }
 
     func toggleMapping() {
         setMapping(!isMapping)
@@ -281,7 +351,7 @@ final class SLAMEngine: ObservableObject {
 
     private func setMapping(_ on: Bool) {
         if on {
-            guard refinementJob == nil, !switchingRefinementVersion else { return }
+            guard refinementJob == nil, !switchingRefinementVersion, !switchingLens, !isUltraWidePreview else { return }
             hasRefinedScene = false
             showingRefinedScene = false
             selectWorkspace(.scene)
@@ -413,7 +483,7 @@ final class SLAMEngine: ObservableObject {
                 if let url = url {
                     self.exportItem = ExportItem(url: url)
                 } else {
-                    self.errorMessage = "导出失败"
+                    self.errorMessage = "The 3D model could not be exported."
                 }
             }
         }
@@ -432,7 +502,7 @@ final class SLAMEngine: ObservableObject {
                 if let url = url {
                     self.datasetItem = ExportItem(url: url)
                 } else {
-                    self.datasetError = "数据集导出失败：需要在设置里打开“记录数据集”后重新扫描。"
+                    self.datasetError = "Dataset export failed. Turn on dataset recording and scan again."
                 }
             }
         }
@@ -454,7 +524,7 @@ final class SLAMEngine: ObservableObject {
         let changedDepth = currentSettings.useSmoothedDepth != newValue.useSmoothedDepth
         settings.set(newValue)
         currentSettings = newValue
-        if changedDepth && activeScene {
+        if changedDepth && activeScene && !isUltraWidePreview {
             ar?.depthPreferenceChanged()
             // v8.4: re-running the session hands the capture device back to auto exposure; re-lock it while mapping
             if isMapping && newValue.lockExposure {
@@ -478,9 +548,13 @@ final class SLAMEngine: ObservableObject {
             clearSpatialFX()
             stopShowcase()
             if isMapping { setMapping(false) }
+            if isUltraWidePreview { stopUltraWidePreview() }
             ar?.pause()
         case .active:
-            ar?.resume()
+            if !isUltraWidePreview {
+                if scanLens == .wide { ar?.selectLensIfNeeded(.wide) }
+                else { ar?.resume() }
+            }
         default:
             break
         }
@@ -842,6 +916,17 @@ final class SLAMEngine: ObservableObject {
 
     private func refreshStats() {
         guard let trainer = trainer else { return }
+        let ready = ar?.scanReady.get() == true && !isUltraWidePreview && !switchingLens
+        if ready != scanReady { scanReady = ready }
+        if activeScene, !isMapping, scanLens == .ultraWide, !isUltraWidePreview, mode == .camera,
+           trainer.map.count == 0, let ar, ar.depthUnavailable.get() {
+            previewOnlyUltraWide = true
+            if UltraWidePreviewCapture.device != nil {
+                startUltraWidePreview()
+            } else {
+                selectScanLens(.wide)
+            }
+        }
         if let progress = refinementJob?.progress.get(), progress != refinementProgress {
             refinementProgress = progress
         }

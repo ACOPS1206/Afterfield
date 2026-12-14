@@ -71,7 +71,7 @@ struct GaussianBirthTracker {
 enum PortalStyle: Int, CaseIterable, Identifiable {
     case circle = 1, scanline = 2
     var id: Int { rawValue }
-    var title: String { self == .circle ? "圆形扩散" : "扫描线" }
+    var title: String { self == .circle ? "Radial expansion" : "Scan line" }
 }
 
 /// Reality <-> Gaussian portal. Inside the boundary the composite shows the Gaussian world, outside the

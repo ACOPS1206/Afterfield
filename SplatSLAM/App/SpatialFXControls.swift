@@ -46,7 +46,7 @@ struct SpatialFXControls: View {
         }
     }
 
-    private func modeButton(_ item: SpatialFXMode, _ title: String, icon: String) -> some View {
+    private func modeButton(_ item: SpatialFXMode, _ title: LocalizedStringKey, icon: String) -> some View {
         let selected = item == mode
         return Button { select(item) } label: {
             ViewThatFits(in: .horizontal) {

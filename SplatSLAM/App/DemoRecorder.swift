@@ -43,7 +43,7 @@ final class DemoRecorder: NSObject, ObservableObject, RPScreenRecorderDelegate {
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         } catch {
-            errorMessage = "Couldn’t create the recordings folder. \(error.localizedDescription)"
+            errorMessage = AppLanguage.formatted("Couldn’t create the recordings folder. %@", error.localizedDescription)
             return
         }
         let date = Date().ISO8601Format().replacingOccurrences(of: ":", with: "-")
@@ -86,7 +86,7 @@ final class DemoRecorder: NSObject, ObservableObject, RPScreenRecorderDelegate {
     nonisolated func screenRecorder(_ screenRecorder: RPScreenRecorder,
                                     didStopRecordingWith previewViewController: RPPreviewViewController?,
                                     error: Error?) {
-        let reason = error?.localizedDescription ?? "The system stopped screen recording."
+        let reason = error?.localizedDescription ?? AppLanguage.text("The system stopped screen recording.")
         Task { @MainActor in
             guard self.phase == .recording, !self.recorder.isRecording else { return }
             self.interruption = reason
@@ -137,13 +137,13 @@ final class DemoRecorder: NSObject, ObservableObject, RPScreenRecorderDelegate {
         switch result {
         case .success(let url):
             lastMovieURL = url
-            if let interruption { errorMessage = "Recording was interrupted. Your clip was saved. \(interruption)" }
+            if let interruption { errorMessage = AppLanguage.formatted("Recording was interrupted. Your clip was saved. %@", interruption) }
         case .failure(let error):
             let nsError = error as NSError
             if nsError.domain == RPRecordingErrorDomain && nsError.code == RPRecordingErrorCode.userDeclined.rawValue {
                 errorMessage = "Screen recording was canceled."
             } else {
-                errorMessage = "Couldn’t save this recording. \(interruption ?? error.localizedDescription)"
+                errorMessage = AppLanguage.formatted("Couldn’t save this recording. %@", interruption ?? error.localizedDescription)
             }
         }
         endBackgroundTask()
@@ -282,8 +282,8 @@ private final class DemoMovieWriter: @unchecked Sendable {
 
         var errorDescription: String? {
             switch self {
-            case .noFrames: return "No video frames were captured."
-            case .encoder: return "The video encoder couldn’t write the captured frames."
+            case .noFrames: return AppLanguage.text("No video frames were captured.")
+            case .encoder: return AppLanguage.text("The video encoder couldn’t write the captured frames.")
             }
         }
     }

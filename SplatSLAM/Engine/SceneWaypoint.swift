@@ -12,7 +12,7 @@ struct SceneWaypoint: Identifiable {
     var transform: simd_float4x4
 
     var id: UUID { anchor.identifier }
-    var name: String { "Place \(number)" }
+    var name: String { AppLanguage.formatted("Place %lld", number) }
     var position: SIMD3<Float> { transform.translation }
 
     static func measure(frame: ARFrame, size: CGSize, number: Int) -> SceneWaypoint? {
