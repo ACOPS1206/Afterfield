@@ -54,6 +54,7 @@ final class MapTrainer {
         let keyframe: Keyframe
         let cropOrigin: SIMD2<Int>?
         let addDetail: Bool
+        let verificationViews: [Keyframe]
     }
     // v9 Phase 1: seeding depth / confidence from the TSDF (LiDAR resolution), reused every keyframe
     private var fusedDepthTex: MTLTexture?
@@ -1714,6 +1715,8 @@ final class MapTrainer {
         let schedule = RefinementSchedule(frameCount: keyframes.count, maxTraining: map.capacity >= 2_000_000 ? 112 : 72)
         let views = schedule.training.map { keyframes[$0] }
         let evaluationViews = schedule.evaluation.map { keyframes[$0] }
+        let heldOut = Set(schedule.evaluation).subtracting(schedule.training)
+        let verificationViews = keyframes.enumerated().compactMap { heldOut.contains($0.offset) ? nil : $0.element }
         let grids = views.map(refinementGrid)
         let cropCounts = grids.compactMap { $0?.count }
         let cropPasses = cropCounts.max() ?? 0
@@ -1745,7 +1748,8 @@ final class MapTrainer {
                 let thermal = ProcessInfo.processInfo.thermalState
                 if thermal == .critical { return failure }
                 let target = RefinementIteration(bufferIndex: index, count: count, step: step,
-                                                 keyframe: keyframe, cropOrigin: cropOrigin, addDetail: addDetail)
+                                                 keyframe: keyframe, cropOrigin: cropOrigin, addDetail: addDetail,
+                                                 verificationViews: verificationViews)
                 if addDetail { touchedVoxels = true }
                 guard let buffer = trainIteration(cfg, uniformSampling: true, refinement: target) else { return failure }
                 buffer.waitUntilCompleted()
@@ -1940,10 +1944,9 @@ final class MapTrainer {
         }
         if let c = crop, let target = cropTarget, cfg.detailSeeds, detailCB == nil, allowDetail,
            pendingResolve == nil, n < map.capacity, wantsDetail {
-            if encodeDetail(enc, cfg, kf: kf, pose: pose, K: c.K, target: target, gain: gain, offset: offset, count: n,
-                            bufferIndex: index, fillHoles: refinement != nil) {
-                detailEncoded = true
-            }
+            detailEncoded = encodeDetail(enc, cfg, kf: kf, pose: pose, K: c.K, target: target, gain: gain,
+                                         offset: offset, count: n, bufferIndex: index,
+                                         refinementViews: refinement?.verificationViews)
         }
 
         // v5 keyframe pose refinement (the first keyframe of the map stays fixed)
@@ -2098,12 +2101,13 @@ final class MapTrainer {
     /// v5: encodes detail_seeds on the current (crop) render; appends at counts[SP_COUNT_APPEND] from `count`.
     private func encodeDetail(_ enc: MTLComputeCommandEncoder, _ cfg: SLAMSettings, kf: Keyframe, pose: CameraPose,
                               K: Intrinsics, target: TrainingRasterizer.CropTarget, gain: SIMD3<Float>,
-                              offset: SIMD3<Float>, count n: Int, bufferIndex: Int, fillHoles: Bool) -> Bool {
+                              offset: SIMD3<Float>, count n: Int, bufferIndex: Int,
+                              refinementViews: [Keyframe]?) -> Bool {
         let maxViews = Int(SP_DETAIL_VIEWS)
         let limit = min(maxViews, cfg.detailVerifyViews)
         let views: [Keyframe]
-        if fillHoles {
-            views = overlappingDetailViews(source: kf, pose: pose, crop: K, limit: limit)
+        if let refinementViews {
+            views = overlappingDetailViews(source: kf, pose: pose, crop: K, limit: limit, frames: refinementViews)
             guard !views.isEmpty else { return false }
         } else {
             views = nearbyDetailViews(source: kf, limit: limit)
@@ -2133,7 +2137,7 @@ final class MapTrainer {
         dp.block = 4
         dp.maxSeeds = min(cfg.detailMax, UInt32(map.capacity - n))
         dp.capacity = UInt32(map.capacity)
-        dp.fillHoles = fillHoles ? 1 : 0
+        dp.fillHoles = refinementViews == nil ? 0 : 1
         dp.ownerIndex = UInt32(kf.id)
         dp.voxelMask = UInt32(voxelEntries - 1)
         dp.minDepth = cfg.minDepth
@@ -2192,7 +2196,8 @@ final class MapTrainer {
 
     /// Prefer other viewpoints with a clear overlapping frustum and a physical baseline.
     /// The Metal kernel still checks the actual depth and colour at every proposed seed.
-    private func overlappingDetailViews(source: Keyframe, pose: CameraPose, crop: Intrinsics, limit: Int) -> [Keyframe] {
+    private func overlappingDetailViews(source: Keyframe, pose: CameraPose, crop: Intrinsics, limit: Int,
+                                        frames: [Keyframe]) -> [Keyframe] {
         guard limit > 0 else { return [] }
         var probes: [SIMD4<Float>] = []
         let w = Float(crop.width), h = Float(crop.height)
@@ -2208,7 +2213,7 @@ final class MapTrainer {
         }
 
         var candidates: [(frame: Keyframe, position: SIMD3<Float>, overlap: Int, baseline: Float)] = []
-        for frame in keyframes where frame !== source {
+        for frame in frames where frame !== source {
             guard frame.hrY != nil, frame.hrC != nil, let intrinsics = frame.hrIntrinsics else { continue }
             let view = frame.pose
             let baseline = simd_distance(pose.position, view.position)
