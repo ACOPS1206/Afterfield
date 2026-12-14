@@ -13,6 +13,7 @@ final class MapTrainer {
     let map: GaussianMap
     let recorder = DatasetRecorder()
     private let settings: Locked<SLAMSettings>
+    private let localize: (String) -> String
     private var raster: TrainingRasterizer
 
     // trainer-thread state
@@ -230,8 +231,9 @@ final class MapTrainer {
         var comparison: (refined: Bool, finished: (Bool) -> Void)?
     }
 
-    init(ctx: MetalContext, settings: Locked<SLAMSettings>) {
+    init(ctx: MetalContext, settings: Locked<SLAMSettings>, localize: @escaping (String) -> String = { $0 }) {
         self.ctx = ctx
+        self.localize = localize
         self.settings = settings
         let cfg = settings.get()
         map = GaussianMap(ctx: ctx, capacity: cfg.capacity)
@@ -3000,23 +3002,23 @@ final class MapTrainer {
         cam.useTex = (cfg.useSurfelTex && texParams != nil) ? 1 : 0
         _ = timedRun { r.encodeForward($0, camera: cam, gaussians: params, depth: kf.depth, cull: cull, texParams: texParams) }
         if cull {
-            rows.append(("LiDAR 遮挡界", timedRun { r.encodeTileDepth($0, depth: kf.depth, cull: true) } ?? -1))
+            rows.append(("LiDAR occlusion bounds", timedRun { r.encodeTileDepth($0, depth: kf.depth, cull: true) } ?? -1))
             cam.cullTiles = 1
         } else {
             cam.cullTiles = 0
         }
         let c = cam
-        rows.append(("投影+剔除", timedRun { r.encodePreprocess($0, camera: c, gaussians: params) } ?? -1))
-        rows.append(("前缀和+实例键", timedRun { r.encodeBinning($0, camera: c) } ?? -1))
-        rows.append(("基数排序 3 轮", timedRun { r.encodeSort($0) } ?? -1))
-        rows.append(("tile 范围+前向", timedRun { r.encodeRender($0, camera: c, texParams: texParams) } ?? -1))
+        rows.append(("Projection and culling", timedRun { r.encodePreprocess($0, camera: c, gaussians: params) } ?? -1))
+        rows.append(("Prefix scan and instance keys", timedRun { r.encodeBinning($0, camera: c) } ?? -1))
+        rows.append(("Radix sort (3 passes)", timedRun { r.encodeSort($0) } ?? -1))
+        rows.append(("Tile ranges and forward pass", timedRun { r.encodeRender($0, camera: c, texParams: texParams) } ?? -1))
         let stats = tileStatistics(r, n: Int(c.numGaussians))
-        rows.append(("损失", timedRun {
+        rows.append(("Loss", timedRun {
             r.encodeLoss($0, keyframe: kf, slot: 0, colorWeight: cfg.colorWeight, depthWeight: cfg.depthWeight,
                          noDepthColorWeight: cfg.noDepthColorWeight, normDepth: cfg.normDepthLoss)
         } ?? -1))
-        rows.append(("反向（2DGS+纹理）", timedRun { r.encodeBackward($0, camera: c, texParams: texParams) } ?? -1))
-        rows.append(("梯度归约+Adam", timedRun {
+        rows.append(("Backward pass", timedRun { r.encodeBackward($0, camera: c, texParams: texParams) } ?? -1))
+        rows.append(("Gradient reduction and Adam", timedRun {
             r.encodeAdam($0, camera: c, params: params, adamM: adamM, adamV: adamV, adam: cfg.adamParams,
                        texParams: texParams, texM: texM, texV: texV)
         } ?? -1))
@@ -3065,19 +3067,21 @@ final class MapTrainer {
         let total = rows.reduce(0) { $0 + max($1.1, 0) }
         let perG = stats.visible > 0 ? Double(instances) / Double(stats.visible) : 0
         var text = title + " · \(r.width)×\(r.height)\n"
-        text += "可见 \(stats.visible) · tile 实例 \(instances)" + String(format: "（每高斯 %.1f 个 tile）\n", perG)
-        text += "每 tile 实例 中位 \(stats.p50) / P90 \(stats.p90) / 最大 \(stats.maxTile)"
-        text += String(format: " · 范围合计/实例 %.2f", Double(stats.rangeSum) / Double(max(1, instances)))
-        text += String(format: " · 未覆盖像素 %.0f%%\n", stats.uncovered * 100)
+        text += String(format: localize("Visible splats: %lld · Tile instances: %lld (%.1f tiles per splat)"),
+                       stats.visible, instances, perG) + "\n"
+        text += String(format: localize("Instances per tile: median %lld / P90 %lld / max %lld"),
+                       stats.p50, stats.p90, stats.maxTile)
+        text += String(format: localize(" · Range total/instances %.2f"), Double(stats.rangeSum) / Double(max(1, instances)))
+        text += String(format: localize(" · Uncovered pixels %.0f%%"), stats.uncovered * 100) + "\n"
         for (name, ms) in rows {
-            text += name + String(format: "  %.2f ms  (%.0f%%)\n", ms, max(ms, 0) / max(total, 1e-6) * 100)
+            text += localize(name) + String(format: "  %.2f ms  (%.0f%%)\n", ms, max(ms, 0) / max(total, 1e-6) * 100)
         }
-        text += String(format: "合计 %.2f ms/迭代", total)
+        text += String(format: localize("Total %.2f ms/iteration"), total)
         return text
     }
 
     private func performProfile() -> String {
-        guard map.count > 0, let kf = keyframes.last else { return "需要先建图（至少 1 个关键帧）再剖析。" }
+        guard map.count > 0, let kf = keyframes.last else { return localize("Capture at least one keyframe before profiling.") }
         waitForInflight()
         let cfg = settings.get()
         let n = map.count
@@ -3087,7 +3091,7 @@ final class MapTrainer {
         let result = profileStages(r, camera: cam, keyframe: kf, params: map.currentParams, adamM: map.currentM,
                                    adamV: map.currentV, cfg: cfg, cull: cfg.cullOccluded,
                                    texParams: map.currentTex, texM: map.currentTexM, texV: map.currentTexV)
-        let text = formatProfile(title: "剖析（最新关键帧）· 高斯 \(n)", rows: result.rows, stats: result.stats,
+        let text = formatProfile(title: String(format: localize("Latest keyframe profile · %lld splats"), n), rows: result.rows, stats: result.stats,
                                  instances: r.lastInstanceCount, r: r)
         statsBox.update { $0.profile = text }
         return text
@@ -3179,11 +3183,11 @@ final class MapTrainer {
         let avg = times.isEmpty ? warm : times.reduce(0, +) / Double(times.count)
         let result = profileStages(r, camera: cam, keyframe: kf, params: params, adamM: mBuf, adamV: vBuf,
                                    cfg: cfg, cull: false, texParams: tBuf, texM: tmBuf, texV: tvBuf)
-        let detail = formatProfile(title: "基准（合成室内场景）· 高斯 \(n)", rows: result.rows, stats: result.stats,
+        let detail = formatProfile(title: String(format: localize("Indoor benchmark · %lld splats"), n), rows: result.rows, stats: result.stats,
                                    instances: r.lastInstanceCount, r: r)
         print(detail)
-        let fwd = result.rows.first(where: { $0.0.hasPrefix("tile") })?.1 ?? 0
-        let bwd = result.rows.first(where: { $0.0.hasPrefix("反向") })?.1 ?? 0
+        let fwd = result.rows.first(where: { $0.0 == "Tile ranges and forward pass" })?.1 ?? 0
+        let bwd = result.rows.first(where: { $0.0 == "Backward pass" })?.1 ?? 0
         let line = "基准 150k 高斯 \(W)×\(H)：" + String(format: "%.1f ms/it（前向 %.1f · 反向 %.1f）", avg, fwd, bwd)
         statsBox.update { s in
             s.benchmark = line
@@ -3197,24 +3201,24 @@ final class MapTrainer {
         var parts: [String] = []
         var allOK = true
         let checks: [(String, () -> (Bool, String))] = [
-            ("扫描", { self.testScan() }),
-            ("排序", { self.testSort() }),
-            ("范围", { self.testRanges() }),
-            ("渲染", { self.testRaster() }),
-            ("训练", { self.testTraining() }),
+            ("Scanning", { self.testScan() }),
+            ("Sorting", { self.testSort() }),
+            ("Ranges", { self.testRanges() }),
+            ("Rendering", { self.testRaster() }),
+            ("Training", { self.testTraining() }),
             ("TSDF", { self.testTSDF() }),
-            ("HR裁剪", { self.testCrop() }),
-            ("位姿梯度", { self.testPoseGradient() }),
-            ("2DGS失真", { self.testDepthDistortion() }),
-            ("局部纹理", { self.testSurfelTexture() }),
+            ("HR crops", { self.testCrop() }),
+            ("Pose gradients", { self.testPoseGradient() }),
+            ("2DGS distortion", { self.testDepthDistortion() }),
+            ("Local textures", { self.testSurfelTexture() }),
         ]
         for (name, check) in checks {
             let (ok, detail) = check()
-            parts.append(ok ? "\(name)✓\(detail)" : "\(name)✗\(detail)")
+            parts.append(localize(name) + (ok ? "✓" : "✗") + detail)
             if !ok { allOK = false }
             print("SelfTest \(name): \(ok ? "OK" : "FAIL") \(detail)")
         }
-        let summary = "自检 " + parts.joined(separator: " ")
+        let summary = localize("GPU checks") + " " + parts.joined(separator: " ")
         statsBox.update { s in
             s.selfTest = summary
             s.selfTestPassed = allOK

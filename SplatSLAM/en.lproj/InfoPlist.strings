@@ -1,0 +1,2 @@
+"NSCameraUsageDescription" = "Afterfield uses the camera and LiDAR to reconstruct your scene on this device.";
+"NSMicrophoneUsageDescription" = "Afterfield detects claps to send waves through your map. You can also tap to send a wave.";

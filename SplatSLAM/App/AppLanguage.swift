@@ -12,7 +12,8 @@ enum AppLanguage: String {
     private var languageCode: String {
         switch self {
         case .system:
-            return Locale.preferredLanguages.first?.hasPrefix("ko") == true ? "ko" : "en"
+            let preferred = Bundle.main.preferredLocalizations.first ?? Locale.preferredLanguages.first
+            return preferred?.hasPrefix("ko") == true ? "ko" : "en"
         case .korean, .english:
             return rawValue
         }

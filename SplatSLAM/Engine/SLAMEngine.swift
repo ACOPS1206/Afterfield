@@ -246,7 +246,7 @@ final class SLAMEngine: ObservableObject {
             return
         }
         self.ctx = ctx
-        let trainer = MapTrainer(ctx: ctx, settings: settings)
+        let trainer = MapTrainer(ctx: ctx, settings: settings, localize: AppLanguage.text)
         let ar = ARSessionController(settings: settings)
         ar.trainer = trainer
         self.trainer = trainer

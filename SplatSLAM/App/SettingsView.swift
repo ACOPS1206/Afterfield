@@ -208,7 +208,7 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    Stepper("LiDAR sampling stride: \(draft.densifyStride)", value: uintBinding(\.densifyStride), in: 1...4)
+                    Stepper("LiDAR sampling stride: \(Int(draft.densifyStride))", value: uintBinding(\.densifyStride), in: 1...4)
                     Picker("Depth confidence", selection: uintBinding(\.minConfidence)) {
                         Text("Low").tag(0)
                         Text("Medium").tag(1)
@@ -303,6 +303,7 @@ struct SettingsView: View {
                 loaded = true
             }
         }
+        .onChange(of: language) { _, _ in engine.profileText = "" }
         .onDisappear { engine.datasetItem = nil }
         .sheet(item: $engine.datasetItem) { item in
             ActivityView(items: [item.url])
