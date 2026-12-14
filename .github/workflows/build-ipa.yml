@@ -3,7 +3,7 @@ name: Build IPA
 on:
   workflow_dispatch:
   push:
-    branches: [localization-ultrawide-macos26]
+    branches: [main, scan-refinement, localization-ultrawide, room-refinement]
 
 permissions:
   contents: read
@@ -37,6 +37,11 @@ jobs:
             xcodebuild -downloadComponent MetalToolchain
           fi
           xcrun --sdk iphoneos metal --version
+
+      - name: Check room refinement coverage
+        run: |
+          xcrun swiftc -O SplatSLAM/Engine/RefinementSchedule.swift Tools/refinementcheck/main.swift -o "$RUNNER_TEMP/refinement-check"
+          "$RUNNER_TEMP/refinement-check"
 
       - name: Build unsigned iOS application
         shell: bash

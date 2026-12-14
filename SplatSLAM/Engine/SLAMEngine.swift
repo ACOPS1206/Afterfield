@@ -436,9 +436,12 @@ final class SLAMEngine: ObservableObject {
                     self.previousIdleTimer = nil
                 }
                 switch outcome {
-                case .completed:
+                case .completed(let showingRefined):
                     self.hasRefinedScene = true
-                    self.showingRefinedScene = true
+                    self.showingRefinedScene = showingRefined
+                    if !showingRefined {
+                        self.errorMessage = "The original is displayed. You can still compare the refined version."
+                    }
                 case .cancelled:
                     break
                 case .failed(let message):

@@ -303,6 +303,7 @@
 "The ZIP includes keyframe JPEGs, LiDAR depth and confidence, ARKit poses, a COLMAP model, and the current PLY map. Use the COLMAP data for offline training or replay the scan with Tools/sim." = "ZIP에 키프레임 JPEG, LiDAR 깊이와 신뢰도, ARKit 자세, COLMAP 모델, 현재 PLY 맵이 포함됩니다. COLMAP 데이터로 오프라인 학습을 하거나 Tools/sim에서 스캔을 재생할 수 있습니다.";
 "The animation highlights newly added splats. Press and hold to open the portal. It also opens once when you switch to the Gaussian view." = "새 스플랫이 나타날 때 애니메이션이 재생됩니다. 화면을 길게 누르면 포털이 열리며 가우시안 보기로 전환할 때도 한 번 열립니다.";
 "The camera session was interrupted." = "카메라 세션이 중단되었습니다.";
+"The original is displayed. You can still compare the refined version." = "원본을 표시합니다. 개선본을 선택해 직접 비교할 수 있습니다.";
 "The scan couldn’t be refined. Try again when your device has cooled down." = "스캔을 정밀화할 수 없습니다. 기기가 식으면 다시 시도하세요.";
 "The system stopped screen recording." = "시스템이 화면 녹화를 중지했습니다.";
 "The ultra-wide camera could not be opened." = "초광각 카메라를 열 수 없습니다.";

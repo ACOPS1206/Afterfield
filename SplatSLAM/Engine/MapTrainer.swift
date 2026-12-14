@@ -27,7 +27,7 @@ final class MapTrainer {
 
     final class RefinementJob {
         enum Outcome {
-            case completed
+            case completed(showingRefined: Bool)
             case cancelled
             case failed(String)
         }
@@ -52,7 +52,7 @@ final class MapTrainer {
         let count: Int
         let step: Int
         let keyframe: Keyframe
-        let useCrop: Bool
+        let cropOrigin: SIMD2<Int>?
         let addDetail: Bool
     }
     // v9 Phase 1: seeding depth / confidence from the TSDF (LiDAR resolution), reused every keyframe
@@ -1711,31 +1711,51 @@ final class MapTrainer {
             }
         }
 
-        // Evenly sample the saved trajectory. Full-image passes bracket three high-resolution crop passes.
-        let viewCount = min(48, keyframes.count)
-        let views = (0..<viewCount).map { keyframes[$0 * (keyframes.count - 1) / (viewCount - 1)] }
-        let passes = 5
+        let schedule = RefinementSchedule(frameCount: keyframes.count, maxTraining: map.capacity >= 2_000_000 ? 112 : 72)
+        let views = schedule.training.map { keyframes[$0] }
+        let evaluationViews = schedule.evaluation.map { keyframes[$0] }
+        let grids = views.map(refinementGrid)
+        let cropCounts = grids.compactMap { $0?.count }
+        let cropPasses = cropCounts.max() ?? 0
+        let total = views.count * 2 + cropCounts.reduce(0, +) + cropCounts.count
         var step = 0
-        for pass in 0..<passes {
-            for keyframe in views {
+
+        // Start with full images, then visit every tile of every selected high-resolution image.
+        // Offset the tile order per view so each sweep covers different parts of the scene.
+        for pass in 0..<(cropPasses + 3) {
+            for (viewIndex, keyframe) in views.enumerated() {
+                let cropOrigin: SIMD2<Int>?
+                let addDetail: Bool
+                switch pass {
+                case 0, 1:
+                    cropOrigin = nil
+                    addDetail = false
+                case cropPasses + 2:
+                    guard let grid = grids[viewIndex] else { continue }
+                    // Finish at camera resolution so a final low-resolution pass cannot soften the result.
+                    cropOrigin = highestErrorCrop(keyframe, grid: grid)
+                    addDetail = false
+                default:
+                    guard let grid = grids[viewIndex], pass - 2 < grid.count else { continue }
+                    cropOrigin = grid.origin(at: (pass - 2 + viewIndex) % grid.count)
+                    addDetail = true
+                }
+
                 guard !job.cancelled.get() && !stopFlag.get() else { return .cancelled }
                 let thermal = ProcessInfo.processInfo.thermalState
                 if thermal == .critical { return failure }
-                let useCrop = (1...3).contains(pass)
-                let addDetail = pass == 1 || pass == 2
                 let target = RefinementIteration(bufferIndex: index, count: count, step: step,
-                                                 keyframe: keyframe, useCrop: useCrop, addDetail: addDetail)
+                                                 keyframe: keyframe, cropOrigin: cropOrigin, addDetail: addDetail)
                 if addDetail { touchedVoxels = true }
                 guard let buffer = trainIteration(cfg, uniformSampling: true, refinement: target) else { return failure }
                 buffer.waitUntilCompleted()
                 guard buffer.status == .completed else { return failure }
                 if addDetail {
-                    // The cursor starts at the current count, including when no high-resolution crop is available.
                     count = max(count, min(map.capacity, Int(raster.counts.contents().load(
                         fromByteOffset: Int(SP_COUNT_APPEND) * 4, as: UInt32.self))))
                 }
                 step += 1
-                job.progress.set(0.95 * Double(step) / Double(passes * viewCount))
+                job.progress.set(0.92 * Double(step) / Double(total))
                 if thermal == .serious { Thread.sleep(forTimeInterval: 0.025) }
             }
         }
@@ -1745,8 +1765,8 @@ final class MapTrainer {
               let enc = cleanup.makeComputeCommandEncoder() else { return failure }
         cfg.carveFloaters = true
         cfg.carveMinViolations = max(3, cfg.carveMinViolations)
-        let depthViewCount = min(Int(SP_CARVE_VIEWS), viewCount)
-        let depthViews = (0..<depthViewCount).map { views[$0 * (viewCount - 1) / (depthViewCount - 1)] }
+        let depthIndices = RefinementSchedule.evenlySpaced(in: schedule.training, count: Int(SP_CARVE_VIEWS))
+        let depthViews = depthIndices.map { keyframes[$0] }
         _ = encodeCarveFloaters(enc, cfg, count: count, params: map.params[index], selectedViews: depthViews)
         enc.endEncoding()
         commitChained(cleanup)
@@ -1754,11 +1774,99 @@ final class MapTrainer {
         guard cleanup.status == .completed else { return failure }
         guard !job.cancelled.get() && !stopFlag.get() else { return .cancelled }
 
-        map.swapBuffers(newCount: count)
-        refinementComparison = RefinementComparison(originalCount: originalCount, refinedCount: count)
+        let showingRefined = prefersRefinedVersion(evaluationViews, cfg: cfg, count: count, index: index, job: job)
+        guard !job.cancelled.get() && !stopFlag.get() else { return .cancelled }
+        if showingRefined { map.swapBuffers(newCount: count) }
+        refinementComparison = RefinementComparison(originalCount: originalCount, refinedCount: count,
+                                                     showingRefined: showingRefined)
         pruneDue = false
         job.progress.set(1)
-        return .completed
+        return .completed(showingRefined: showingRefined)
+    }
+
+    private func refinementGrid(_ frame: Keyframe) -> RefinementSchedule.CropGrid? {
+        guard let k = frame.hrIntrinsics, frame.hrY != nil, frame.hrC != nil,
+              k.width >= raster.width, k.height >= raster.height else { return nil }
+        return RefinementSchedule.CropGrid(fullWidth: k.width, fullHeight: k.height,
+                                           width: raster.width, height: raster.height)
+    }
+
+    private func highestErrorCrop(_ frame: Keyframe, grid: RefinementSchedule.CropGrid) -> SIMD2<Int> {
+        let errors = frame.hrErr.get()
+        let columns = (grid.fullWidth + 31) / 32
+        var selected = grid.origin(at: grid.count / 2)
+        var worst: Float = -1
+        for i in 0..<grid.count {
+            let origin = grid.origin(at: i)
+            let maxX = (origin.x + grid.width - 1) / 32
+            let maxY = (origin.y + grid.height - 1) / 32
+            var sum: Float = 0
+            var count: Float = 0
+            for y in (origin.y / 32)...maxY {
+                for x in (origin.x / 32)...maxX {
+                    let index = y * columns + x
+                    guard index < errors.count, errors[index].isFinite, errors[index] >= 0 else { continue }
+                    sum += min(errors[index], 0.3)
+                    count += 1
+                }
+            }
+            let error = count > 0 ? sum / count : -1
+            if error > worst {
+                worst = error
+                selected = origin
+            }
+        }
+        return selected
+    }
+
+    /// Compare full frames plus high-resolution patches from the same viewpoints with identical render settings.
+    /// Evaluation views are omitted from the refinement schedule when the scan has enough keyframes.
+    private func prefersRefinedVersion(_ views: [Keyframe], cfg: SLAMSettings, count: Int, index: Int,
+                                        job: RefinementJob) -> Bool {
+        var originalTotal: Float = 0
+        var refinedTotal: Float = 0
+        var regressions = 0
+        var measured = 0
+        for (i, frame) in views.enumerated() {
+            var origins: [SIMD2<Int>?] = [nil]
+            if let grid = refinementGrid(frame) { origins.append(grid.origin(at: (i + grid.count / 2) % grid.count)) }
+            for origin in origins {
+                guard !job.cancelled.get(), !stopFlag.get(),
+                      let original = refinementPhotoError(frame, cfg: cfg, origin: origin,
+                                                          params: map.currentParams, count: map.count),
+                      let refined = refinementPhotoError(frame, cfg: cfg, origin: origin,
+                                                         params: map.params[index], count: count) else { return false }
+                originalTotal += original
+                refinedTotal += refined
+                if refined > original + max(0.004, original * 0.08) { regressions += 1 }
+                measured += 1
+            }
+            job.progress.set(0.92 + 0.07 * Double(i + 1) / Double(views.count))
+        }
+        return measured > 0 && refinedTotal <= originalTotal * 1.02 && regressions <= measured / 4
+    }
+
+    private func refinementPhotoError(_ frame: Keyframe, cfg: SLAMSettings, origin: SIMD2<Int>?,
+                                      params: MTLBuffer, count: Int) -> Float? {
+        var intrinsics = frame.intrinsics
+        var crop: TrainingRasterizer.CropTarget?
+        if let origin, let k = frame.hrIntrinsics, let y = frame.hrY, let c = frame.hrC {
+            intrinsics = Intrinsics(fx: k.fx, fy: k.fy, cx: k.cx - Float(origin.x), cy: k.cy - Float(origin.y),
+                                    width: raster.width, height: raster.height)
+            crop = TrainingRasterizer.CropTarget(hrY: y, hrC: c, origin: SIMD2(UInt32(origin.x), UInt32(origin.y)),
+                                                depthScale: Float(frame.intrinsics.width) / Float(k.width))
+        }
+        let ref = frame.refine.get()
+        let camera = raster.makeCamera(pose: frame.pose, intrinsics: intrinsics, numGaussians: count)
+        guard timedRun({ enc in
+            raster.encodeForward(enc, camera: camera, gaussians: params)
+            raster.encodeLoss(enc, keyframe: frame, slot: 0, colorWeight: 1, depthWeight: 0, crop: crop,
+                              exposure: cfg.exposureComp ? (ref.gain, ref.b) : nil)
+        }) != nil else { return nil }
+        let loss = raster.lossTotals(slot: 0)
+        let pixels = Float(raster.width * raster.height)
+        let error = loss.l1 / (pixels * 3)
+        return error.isFinite ? error : nil
     }
 
     private func selectRefinementVersion(refined: Bool) -> Bool {
@@ -1789,12 +1897,13 @@ final class MapTrainer {
         let W = raster.width, H = raster.height
         let hrEligible = (refinement != nil || cfg.hrTraining) && kf.hrY != nil && kf.hrC != nil &&
                          (kf.hrIntrinsics?.width ?? 0) >= W && (kf.hrIntrinsics?.height ?? 0) >= H
-        let trainCrop = hrEligible && (refinement?.useCrop ?? (Float.random(in: 0..<1) < cfg.hrShare))
+        let trainCrop = hrEligible && (refinement == nil ? Float.random(in: 0..<1) < cfg.hrShare : refinement?.cropOrigin != nil)
         let ref = kf.refine.get()
         let pose = kf.pose
         var crop: (x0: Int, y0: Int, K: Intrinsics, hw: Int)?
         if trainCrop, let hrK = kf.hrIntrinsics {
-            let (x0, y0) = pickCrop(kf, hrWidth: hrK.width, hrHeight: hrK.height)
+            let origin = refinement?.cropOrigin
+            let (x0, y0) = origin.map { ($0.x, $0.y) } ?? pickCrop(kf, hrWidth: hrK.width, hrHeight: hrK.height)
             let K = Intrinsics(fx: hrK.fx, fy: hrK.fy, cx: hrK.cx - Float(x0), cy: hrK.cy - Float(y0), width: W, height: H)
             crop = (x0, y0, K, hrK.width)
         }
@@ -1831,9 +1940,10 @@ final class MapTrainer {
         }
         if let c = crop, let target = cropTarget, cfg.detailSeeds, detailCB == nil, allowDetail,
            pendingResolve == nil, n < map.capacity, wantsDetail {
-            encodeDetail(enc, cfg, kf: kf, pose: pose, K: c.K, target: target, gain: gain, offset: offset, count: n,
-                         bufferIndex: index, fillHoles: refinement != nil)
-            detailEncoded = true
+            if encodeDetail(enc, cfg, kf: kf, pose: pose, K: c.K, target: target, gain: gain, offset: offset, count: n,
+                            bufferIndex: index, fillHoles: refinement != nil) {
+                detailEncoded = true
+            }
         }
 
         // v5 keyframe pose refinement (the first keyframe of the map stays fixed)
@@ -1988,7 +2098,16 @@ final class MapTrainer {
     /// v5: encodes detail_seeds on the current (crop) render; appends at counts[SP_COUNT_APPEND] from `count`.
     private func encodeDetail(_ enc: MTLComputeCommandEncoder, _ cfg: SLAMSettings, kf: Keyframe, pose: CameraPose,
                               K: Intrinsics, target: TrainingRasterizer.CropTarget, gain: SIMD3<Float>,
-                              offset: SIMD3<Float>, count n: Int, bufferIndex: Int, fillHoles: Bool) {
+                              offset: SIMD3<Float>, count n: Int, bufferIndex: Int, fillHoles: Bool) -> Bool {
+        let maxViews = Int(SP_DETAIL_VIEWS)
+        let limit = min(maxViews, cfg.detailVerifyViews)
+        let views: [Keyframe]
+        if fillHoles {
+            views = overlappingDetailViews(source: kf, pose: pose, crop: K, limit: limit)
+            guard !views.isEmpty else { return false }
+        } else {
+            views = nearbyDetailViews(source: kf, limit: limit)
+        }
         ctx.encodeFill(enc, buffer: raster.counts, offset: Int(SP_COUNT_APPEND) * 4, value: UInt32(n), count: 1)
         ctx.encodeFill(enc, buffer: raster.counts, offset: Int(SP_COUNT_DETAIL) * 4, value: 0, count: 1)
         ctx.encodeFill(enc, buffer: raster.counts, offset: Int(SP_COUNT_DETAIL_REJECT) * 4, value: 0, count: 2)
@@ -2018,18 +2137,6 @@ final class MapTrainer {
         dp.ownerIndex = UInt32(kf.id)
         dp.voxelMask = UInt32(voxelEntries - 1)
         dp.minDepth = cfg.minDepth
-        // v5.1 multi-view check: the nearest other keyframes (in insertion order) that still hold an HR copy
-        let maxViews = Int(SP_DETAIL_VIEWS)
-        var views: [Keyframe] = []
-        if cfg.detailVerifyViews > 0, let me = keyframes.firstIndex(where: { $0 === kf }) {
-            var d = 1
-            while views.count < min(maxViews, cfg.detailVerifyViews) && (me - d >= 0 || me + d < keyframes.count) {
-                for j in [me - d, me + d] where j >= 0 && j < keyframes.count && views.count < min(maxViews, cfg.detailVerifyViews) {
-                    if keyframes[j].hrY != nil && keyframes[j].hrC != nil && keyframes[j].hrIntrinsics != nil { views.append(keyframes[j]) }
-                }
-                d += 1
-            }
-        }
         var r0 = [SIMD4<Float>](), r1 = [SIMD4<Float>](), r2 = [SIMD4<Float>](), kk = [SIMD4<Float>]()
         for v in views {
             let (a, b, c) = v.pose.worldToCam.rowsWithTranslation
@@ -2065,6 +2172,73 @@ final class MapTrainer {
             enc.setTexture(v?.depth ?? kf.depth, index: 3 + 2 * maxViews + i)
         }
         enc.dispatch2D(detailPSO, width: raster.width / 4, height: raster.height / 4)
+        return true
+    }
+
+    /// Live seeding uses recent neighbours so it does not search the whole scan while recording.
+    private func nearbyDetailViews(source: Keyframe, limit: Int) -> [Keyframe] {
+        guard limit > 0, let center = keyframes.firstIndex(where: { $0 === source }) else { return [] }
+        var views: [Keyframe] = []
+        var distance = 1
+        while views.count < limit && (center - distance >= 0 || center + distance < keyframes.count) {
+            for i in [center - distance, center + distance] where keyframes.indices.contains(i) && views.count < limit {
+                let frame = keyframes[i]
+                if frame.hrY != nil && frame.hrC != nil && frame.hrIntrinsics != nil { views.append(frame) }
+            }
+            distance += 1
+        }
+        return views
+    }
+
+    /// Prefer other viewpoints with a clear overlapping frustum and a physical baseline.
+    /// The Metal kernel still checks the actual depth and colour at every proposed seed.
+    private func overlappingDetailViews(source: Keyframe, pose: CameraPose, crop: Intrinsics, limit: Int) -> [Keyframe] {
+        guard limit > 0 else { return [] }
+        var probes: [SIMD4<Float>] = []
+        let w = Float(crop.width), h = Float(crop.height)
+        let points: [SIMD2<Float>] = [SIMD2(0.5, 0.5), SIMD2(0.2, 0.2), SIMD2(0.8, 0.2),
+                                      SIMD2(0.2, 0.8), SIMD2(0.8, 0.8)]
+        let depths: [Float] = [0.6, 1.2, 2.4]
+        for depth in depths {
+            for point in points {
+                let x = (point.x * w - crop.cx) / crop.fx * depth
+                let y = (point.y * h - crop.cy) / crop.fy * depth
+                probes.append(pose.camToWorld * SIMD4(x, y, depth, 1))
+            }
+        }
+
+        var candidates: [(frame: Keyframe, position: SIMD3<Float>, overlap: Int, baseline: Float)] = []
+        for frame in keyframes where frame !== source {
+            guard frame.hrY != nil, frame.hrC != nil, let intrinsics = frame.hrIntrinsics else { continue }
+            let view = frame.pose
+            let baseline = simd_distance(pose.position, view.position)
+            guard baseline >= 0.07, baseline <= 1.5 else { continue }
+            let transform = view.worldToCam
+            var overlap = 0
+            for probe in probes {
+                let p = transform * probe
+                guard p.z > 0 else { continue }
+                let x = p.x * intrinsics.fx / p.z + intrinsics.cx
+                let y = p.y * intrinsics.fy / p.z + intrinsics.cy
+                if x >= 2, x < Float(intrinsics.width - 2), y >= 2, y < Float(intrinsics.height - 2) {
+                    overlap += 1
+                }
+            }
+            if overlap > 0 { candidates.append((frame, view.position, overlap, baseline)) }
+        }
+        candidates.sort { a, b in
+            if a.overlap != b.overlap { return a.overlap > b.overlap }
+            return a.baseline < b.baseline
+        }
+        var positions: [SIMD3<Float>] = []
+        var selected: [Keyframe] = []
+        for candidate in candidates {
+            guard positions.allSatisfy({ simd_distance($0, candidate.position) >= 0.07 }) else { continue }
+            selected.append(candidate.frame)
+            positions.append(candidate.position)
+            if selected.count == limit { break }
+        }
+        return selected
     }
 
     /// One byte per tile: 1 where the keyframe's last measured error is high, unknown, or picked
