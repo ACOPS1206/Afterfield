@@ -267,7 +267,7 @@ struct SettingsView: View {
                             if engine.isProfiling { ProgressView() }
                         }
                     }
-                    .disabled(engine.stats.gaussians == 0 || engine.isProfiling)
+                    .disabled(engine.stats.gaussians == 0 || engine.isProfiling || engine.hasRefinedScene)
                     if !engine.profileText.isEmpty {
                         Text(engine.profileText)
                             .font(.system(size: 12, design: .monospaced))

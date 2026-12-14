@@ -38,6 +38,8 @@ struct ContentView: View {
 
     private var hasMap: Bool { engine.stats.gaussians > 0 }
     private var canReview: Bool { reviewing && hasMap }
+    private var refiningScene: Bool { engine.refinementProgress != nil }
+    private var updatingScene: Bool { refiningScene || engine.switchingRefinementVersion }
     private var drivingView: Bool { engine.playground?.driverViewEnabled == true }
     private var cameraVisible: Bool { engine.mode == .camera }
     private var canUseSpatialFX: Bool {
@@ -277,12 +279,13 @@ struct ContentView: View {
                 }
                 if hasMap {
                     Button { engine.exportPLY() } label: { Label(engine.editor == nil ? "Export 3D model" : "Export original 3D model", systemImage: "square.and.arrow.up") }
-                        .disabled(engine.isExporting || engine.isMapping)
+                        .disabled(engine.isExporting || engine.isMapping || updatingScene)
                     if engine.mode.isFree {
                         Button { engine.resetOrbit() } label: { Label("Recenter view", systemImage: "scope") }
                         Button { engine.levelView() } label: { Label("Level horizon", systemImage: "level") }
                     }
                     Button(role: .destructive) { confirmReset = true } label: { Label("Clear scene", systemImage: "trash") }
+                        .disabled(updatingScene)
                 }
             } label: {
                 Image(systemName: "ellipsis").font(.system(size: 19, weight: .bold))
@@ -290,6 +293,7 @@ struct ContentView: View {
                     .background(.black.opacity(0.38), in: Circle())
             }
             .accessibilityLabel("More options")
+            .disabled(updatingScene)
         }
         .buttonStyle(.plain)
     }
@@ -336,8 +340,13 @@ struct ContentView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            if canUseSpatialFX {
+            if refiningScene || (canReview && engine.mode.isFree && !drivingView) {
+                refinementControls
+            }
+
+            if canUseSpatialFX && !refiningScene {
                 workspaceControls
+                    .disabled(engine.switchingRefinementVersion)
                 if engine.workspace == .effects {
                     SpatialFXControls(mode: engine.spatialFXMode, select: engine.selectSpatialFX,
                                       curvature: engine.foldCurvature, setCurvature: engine.setFoldCurvature,
@@ -352,7 +361,7 @@ struct ContentView: View {
             }
 
             HStack(spacing: 9) {
-                if canReview && drivingView {
+                if canReview && (drivingView || refiningScene) {
                     Spacer(minLength: 0)
                 } else if canReview {
                     Button {
@@ -400,6 +409,57 @@ struct ContentView: View {
             .padding(.top, 4)
         }
         .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private var refinementControls: some View {
+        if let progress = engine.refinementProgress {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text(engine.cancellingRefinement ? "Cancelling…" : "Refining scan")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Button("Cancel", action: engine.cancelRefinement)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(fieldLime)
+                        .disabled(engine.cancellingRefinement)
+                }
+                ProgressView(value: progress)
+                    .accessibilityLabel("Scan refinement progress")
+            }
+            .padding(12)
+            .background(.black.opacity(0.56), in: RoundedRectangle(cornerRadius: 16))
+        } else if engine.hasRefinedScene {
+            HStack(spacing: 4) {
+                refinementVersion("Original", refined: false)
+                refinementVersion("Refined", refined: true)
+            }
+            .padding(4)
+            .background(.black.opacity(0.56), in: Capsule())
+            .disabled(!engine.canCompareRefinement || engine.isExporting)
+        } else if engine.canCompareRefinement {
+            Button(action: engine.refineScene) {
+                minorLabel("Refine scan", icon: "wand.and.stars")
+            }
+            .disabled(engine.stats.keyframes < 3 || engine.isExporting)
+            .opacity(engine.stats.keyframes >= 3 ? 1 : 0.55)
+            .accessibilityHint(engine.stats.keyframes < 3
+                               ? "Capture the scene from at least three viewpoints."
+                               : "Uses captured viewpoints to add detail and clean up the scan.")
+        }
+    }
+
+    private func refinementVersion(_ title: String, refined: Bool) -> some View {
+        let selected = engine.showingRefinedScene == refined
+        return Button { engine.showRefinementVersion(refined: refined) } label: {
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+                .padding(.horizontal, 13)
+                .frame(minHeight: 36)
+                .foregroundStyle(selected ? fieldInk : .white)
+                .background(selected ? fieldLime : .clear, in: Capsule())
+        }
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private var workspaceControls: some View {

@@ -852,6 +852,21 @@ static inline float3 sp_hr_rgb(texture2d<float, access::read> hY, texture2d<floa
 // alpha, checked against the keyframe's LiDAR) gets a small Gaussian (sigma = scale x HR pixel footprint,
 // flattened along the rendered normal, colour = what the photo needs, opacity opacityLogit), at most one per
 // detail voxel (level SP_DETAIL_LEVEL in the voxel hash) and at most maxSeeds per pass.
+// A hole seed needs a complete, locally continuous LiDAR neighborhood. Avoid depth edges where
+// foreground and background measurements can fall into the same training-resolution pixel.
+inline bool sp_detail_hole_depth(texture2d<float, access::read> depthMap, uint2 p, float d, float minDepth) {
+    if (!(d > minDepth) || p.x < 1u || p.y < 1u ||
+        p.x + 1u >= depthMap.get_width() || p.y + 1u >= depthMap.get_height()) return false;
+    float tolerance = 0.02f + 0.015f * d;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            float neighbor = depthMap.read(uint2(int(p.x) + x, int(p.y) + y)).r;
+            if (!(neighbor > minDepth && fabs(neighbor - d) <= tolerance)) return false;
+        }
+    }
+    return true;
+}
+
 kernel void detail_seeds(device const float4* renderColor        [[buffer(0)]],
                          device const float* renderDepth         [[buffer(1)]],
                          device GaussianParams* params           [[buffer(2)]],
@@ -883,8 +898,18 @@ kernel void detail_seeds(device const float4* renderColor        [[buffer(0)]],
                 uint x = gid.x * B + xx, y = gid.y * B + yy;
                 if (x < 1u || y < 1u || x + 1u >= W || y + 1u >= H) continue;
                 float4 c = renderColor[y * W + x];
-                if (c.w < 0.9f) continue;
                 uint2 hp = uint2(x + dp.cropOrigin.x, y + dp.cropOrigin.y);
+                if (c.w < 0.9f) {
+                    if (dp.fillHoles == 0u || dp.numViews < 2u || c.w >= 0.55f) continue;
+                    float score = 0.3f * (1.0f - c.w);
+                    if (score <= best) continue;
+                    uint2 dq = min(uint2((float2(hp) + 0.5f) * dp.depthScale),
+                                   uint2(depthMap.get_width() - 1u, depthMap.get_height() - 1u));
+                    if (!sp_detail_hole_depth(depthMap, dq, depthMap.read(dq).r, dp.minDepth)) continue;
+                    best = score;
+                    bp = uint2(x, y);
+                    continue;
+                }
                 float3 t = sp_hr_rgb(hrY, hrC, hp);
                 float e = (fabs(dp.expGain.x * c.x + dp.expOffset.x - t.x) + fabs(dp.expGain.y * c.y + dp.expOffset.y - t.y) +
                            fabs(dp.expGain.z * c.z + dp.expOffset.z - t.z)) * (1.0f / 3.0f);
@@ -905,6 +930,8 @@ kernel void detail_seeds(device const float4* renderColor        [[buffer(0)]],
             uint2 dq = uint2(min((float(hp.x) + 0.5f) * dp.depthScale, float(depthMap.get_width() - 1u)),
                              min((float(hp.y) + 0.5f) * dp.depthScale, float(depthMap.get_height() - 1u)));
             float ld = depthMap.read(dq).r;
+            bool hole = a < 0.55f;
+            if (hole) d = ld;
             bool ok = d > dp.minDepth && (!(ld > 0.0f) || fabs(ld - d) <= dp.depthTol + 0.02f * ld);
             float4 K = dp.cropIntrinsics;
             float3 pc = float3((float(bp.x) - K.z) / K.x * d, (float(bp.y) - K.w) / K.y * d, d);
@@ -915,6 +942,10 @@ kernel void detail_seeds(device const float4* renderColor        [[buffer(0)]],
                 float3 tc = sp_hr_rgb(hrY, hrC, hp);
                 uint sup = 0u, con = 0u;
                 for (uint v = 0u; v < min(dp.numViews, uint(SP_DETAIL_VIEWS)); ++v) {
+                    if (hole) {
+                        float3 sourceCenter = float3(dp.camRow0.w, dp.camRow1.w, dp.camRow2.w);
+                        if (length(sp_xform(dp.vRow0[v], dp.vRow1[v], dp.vRow2[v], sourceCenter)) < 0.07f) continue;
+                    }
                     float3 q = sp_xform(dp.vRow0[v], dp.vRow1[v], dp.vRow2[v], pw);
                     if (!(q.z > dp.minDepth)) continue;
                     float4 Kv = dp.vIntrinsics[v];
@@ -924,7 +955,7 @@ kernel void detail_seeds(device const float4* renderColor        [[buffer(0)]],
                     uint2 dq2 = uint2(min((float(ui) + 0.5f) * dp.viewDepthScale, float(vD[v].get_width() - 1u)),
                                       min((float(vi) + 0.5f) * dp.viewDepthScale, float(vD[v].get_height() - 1u)));
                     float vd = vD[v].read(dq2).r;
-                    if (!(vd > 0.0f) || fabs(vd - q.z) > 0.03f + 0.03f * q.z) continue;     // occluded / unknown
+                    if (!(vd > 0.0f) || fabs(vd - q.z) > 0.03f + (hole ? 0.015f : 0.03f) * q.z) continue;
                     float3 lo = float3(1.0e9f), hi = float3(-1.0e9f);
                     for (int oy = -1; oy <= 1; ++oy)
                         for (int ox = -1; ox <= 1; ++ox) {
@@ -938,7 +969,8 @@ kernel void detail_seeds(device const float4* renderColor        [[buffer(0)]],
                     if (agree) sup += 1u; else con += 1u;
                 }
                 if (sup + con == 0u) { ok = false; noViewFlag = 1u; }            // nobody else sees it yet: later
-                else if (sup < dp.verifyNeed || con > sup) { ok = false; rejectFlag = 1u; }
+                else if (sup < (hole ? max(2u, dp.verifyNeed) : dp.verifyNeed) ||
+                         con > (hole ? 0u : sup)) { ok = false; rejectFlag = 1u; }
             }
             if (ok) ok = sp_voxel_claim(voxelTable, dp.voxelMask, int(floor(pw.x / vs)), int(floor(pw.y / vs)),
                                         int(floor(pw.z / vs)), uint(SP_DETAIL_LEVEL));
@@ -947,14 +979,21 @@ kernel void detail_seeds(device const float4* renderColor        [[buffer(0)]],
                 float3 nb[4];
                 const int2 off[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
                 for (uint k = 0u; k < 4u; ++k) {
-                    uint2 q = uint2(uint(int(bp.x) + off[k].x), uint(int(bp.y) + off[k].y));
-                    float aa = renderColor[q.y * W + q.x].w;
-                    float dd = aa > 0.5f ? renderDepth[q.y * W + q.x] / aa : d;
-                    nb[k] = float3((float(q.x) - K.z) / K.x * dd, (float(q.y) - K.w) / K.y * dd, dd);
+                    float2 pixel = float2(bp) + float2(off[k]);
+                    float dd;
+                    if (hole) {
+                        dd = depthMap.read(uint2(int2(dq) + off[k])).r;
+                        pixel = (float2(int2(dq) + off[k]) + 0.5f) / dp.depthScale - float2(dp.cropOrigin) - 0.5f;
+                    } else {
+                        uint2 q = uint2(pixel);
+                        float aa = renderColor[q.y * W + q.x].w;
+                        dd = aa > 0.5f ? renderDepth[q.y * W + q.x] / aa : d;
+                    }
+                    nb[k] = float3((pixel.x - K.z) / K.x * dd, (pixel.y - K.w) / K.y * dd, dd);
                 }
                 float3 n = cross(nb[1] - nb[0], nb[3] - nb[2]);
                 float nl = length(n);
-                float sigma = dp.scale * d / K.x;
+                float sigma = (hole ? max(dp.scale, 1.3f) : dp.scale) * d / K.x;
                 float ls = log(sigma), lsz = ls;
                 float4 q = float4(1.0f, 0.0f, 0.0f, 0.0f);
                 if (nl > 1.0e-12f) {

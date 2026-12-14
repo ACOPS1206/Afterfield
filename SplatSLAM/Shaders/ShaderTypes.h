@@ -226,7 +226,7 @@ typedef struct {
     SPUInt   ownerIndex;
     SPUInt   voxelMask;
     float    minDepth;
-    SPUInt   pad0;
+    SPUInt   fillHoles;        // post-scan only: seed under-covered pixels from verified LiDAR
     SPUInt   pad1;
     // v5.1 multi-view check against "floating grain": the candidate's surface point is projected into up to
     // SP_DETAIL_VIEWS other keyframes with an HR copy; a view supports it when the photo colour lies within

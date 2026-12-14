@@ -192,6 +192,17 @@ final class SLAMEngine: ObservableObject {
     @Published var errorMessage: String?
     @Published var exportItem: ExportItem?
     @Published var isExporting = false
+    @Published private(set) var refinementProgress: Double?
+    @Published private(set) var cancellingRefinement = false
+    @Published private(set) var hasRefinedScene = false
+    @Published private(set) var showingRefinedScene = false
+    @Published private(set) var switchingRefinementVersion = false
+    private var refinementJob: MapTrainer.RefinementJob?
+
+    var canCompareRefinement: Bool {
+        mode == .free && !isMapping && !isProfiling && refinementJob == nil && !switchingRefinementVersion &&
+            editor == nil && !preparingEditor && playground == nil
+    }
     @Published var isProfiling = false
     @Published var profileText = ""
     @Published var isExportingDataset = false
@@ -270,6 +281,9 @@ final class SLAMEngine: ObservableObject {
 
     private func setMapping(_ on: Bool) {
         if on {
+            guard refinementJob == nil, !switchingRefinementVersion else { return }
+            hasRefinedScene = false
+            showingRefinedScene = false
             selectWorkspace(.scene)
             stopShowcase()
             measuredEcho = false
@@ -318,6 +332,9 @@ final class SLAMEngine: ObservableObject {
     }
 
     func reset() {
+        guard refinementJob == nil, !switchingRefinementVersion else { return }
+        hasRefinedScene = false
+        showingRefinedScene = false
         selectWorkspace(.scene)
         stopShowcase()
         mode = .camera
@@ -332,8 +349,62 @@ final class SLAMEngine: ObservableObject {
         viewState.needsOrbitReset = true
     }
 
+    func refineScene() {
+        guard canCompareRefinement, activeScene, !hasRefinedScene, !isExporting,
+              let trainer, stats.keyframes >= 3, trainer.map.count > 0 else { return }
+        selectWorkspace(.scene)
+        stopShowcase()
+        walking = false
+        let job = MapTrainer.RefinementJob { [weak self] outcome in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.refinementJob = nil
+                self.refinementProgress = nil
+                self.cancellingRefinement = false
+                if let prior = self.previousIdleTimer {
+                    UIApplication.shared.isIdleTimerDisabled = prior
+                    self.previousIdleTimer = nil
+                }
+                switch outcome {
+                case .completed:
+                    self.hasRefinedScene = true
+                    self.showingRefinedScene = true
+                case .cancelled:
+                    break
+                case .failed(let message):
+                    self.errorMessage = message
+                }
+            }
+        }
+        refinementJob = job
+        refinementProgress = 0
+        previousIdleTimer = UIApplication.shared.isIdleTimerDisabled
+        UIApplication.shared.isIdleTimerDisabled = true
+        trainer.requestRefinement(job)
+    }
+
+    func cancelRefinement() {
+        guard let refinementJob else { return }
+        cancellingRefinement = true
+        refinementJob.cancelled.set(true)
+    }
+
+    func showRefinementVersion(refined: Bool) {
+        guard hasRefinedScene, canCompareRefinement, !isExporting, let trainer,
+              refined != showingRefinedScene else { return }
+        stopShowcase()
+        walking = false
+        switchingRefinementVersion = true
+        trainer.selectRefinementVersion(refined: refined) { [weak self] selected in
+            DispatchQueue.main.async {
+                self?.showingRefinedScene = selected
+                self?.switchingRefinementVersion = false
+            }
+        }
+    }
+
     func exportPLY() {
-        guard let trainer = trainer, !isExporting else { return }
+        guard let trainer = trainer, !isExporting, refinementJob == nil, !switchingRefinementVersion else { return }
         isExporting = true
         trainer.requestExport { [weak self] url in
             DispatchQueue.main.async {
@@ -369,7 +440,7 @@ final class SLAMEngine: ObservableObject {
 
     /// Times every stage of one training iteration (see MapTrainer.performProfile).
     func profile() {
-        guard let trainer = trainer, !isProfiling else { return }
+        guard let trainer = trainer, !isProfiling, refinementJob == nil, !hasRefinedScene else { return }
         isProfiling = true
         trainer.requestProfile { [weak self] text in
             DispatchQueue.main.async {
@@ -402,6 +473,7 @@ final class SLAMEngine: ObservableObject {
         updateHandControl()
         switch phase {
         case .background:
+            cancelRefinement()
             if workspace == .play { selectWorkspace(.scene) }
             clearSpatialFX()
             stopShowcase()
@@ -465,7 +537,7 @@ final class SLAMEngine: ObservableObject {
 
 
     func selectWorkspace(_ choice: SceneWorkspace) {
-        guard choice != workspace else { return }
+        guard choice != workspace, refinementJob == nil, !switchingRefinementVersion else { return }
         let editing = choice == .edit || choice == .lighting
         if editing {
             guard !isMapping, mode == .free, let trainer, let ctx, trainer.map.count > 0 else { return }
@@ -770,6 +842,9 @@ final class SLAMEngine: ObservableObject {
 
     private func refreshStats() {
         guard let trainer = trainer else { return }
+        if let progress = refinementJob?.progress.get(), progress != refinementProgress {
+            refinementProgress = progress
+        }
         if canUseHands, let frame = ar?.session.currentFrame {
             hands.submit(frame.capturedImage, timestamp: frame.timestamp)
         }

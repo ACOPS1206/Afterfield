@@ -91,8 +91,8 @@ final class GaussianMap {
 
     var geometryVersion: Int { lock.lock(); defer { lock.unlock() }; return geometryVersionValue }
 
-    /// Called after compaction wrote the survivors into the other buffer set.
-    func swapAfterCompaction(newCount: Int) {
+    /// Publishes the other buffer set and invalidates display caches keyed to the active geometry.
+    func swapBuffers(newCount: Int) {
         lock.lock()
         current = 1 - current
         countValue = max(0, min(newCount, capacity))

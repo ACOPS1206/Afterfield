@@ -22,6 +22,38 @@ final class MapTrainer {
     private var earlyAnchorUpdates: [Int: simd_float4x4] = [:]
     private var maxKeyframeId = -1
     private var iteration = 0
+    private var refinementComparison: RefinementComparison?
+
+    final class RefinementJob {
+        enum Outcome {
+            case completed
+            case cancelled
+            case failed(String)
+        }
+
+        let cancelled = Locked(false)
+        let progress = Locked<Double>(0)
+        let completion: (Outcome) -> Void
+
+        init(completion: @escaping (Outcome) -> Void) {
+            self.completion = completion
+        }
+    }
+
+    private struct RefinementComparison {
+        let originalCount: Int
+        let refinedCount: Int
+        var showingRefined = true
+    }
+
+    private struct RefinementIteration {
+        let bufferIndex: Int
+        let count: Int
+        let step: Int
+        let keyframe: Keyframe
+        let useCrop: Bool
+        let addDetail: Bool
+    }
     // v9 Phase 1: seeding depth / confidence from the TSDF (LiDAR resolution), reused every keyframe
     private var fusedDepthTex: MTLTexture?
     private var fusedConfTex: MTLTexture?
@@ -183,6 +215,8 @@ final class MapTrainer {
         var exportRequest: ((URL?) -> Void)?
         var datasetRequest: ((URL?) -> Void)?
         var profileRequest: ((String) -> Void)?
+        var refinement: RefinementJob?
+        var comparison: (refined: Bool, finished: (Bool) -> Void)?
     }
 
     private struct StepWork {
@@ -192,6 +226,8 @@ final class MapTrainer {
         var export: ((URL?) -> Void)?
         var dataset: ((URL?) -> Void)?
         var profile: ((String) -> Void)?
+        var refinement: RefinementJob?
+        var comparison: (refined: Bool, finished: (Bool) -> Void)?
     }
 
     init(ctx: MetalContext, settings: Locked<SLAMSettings>) {
@@ -287,6 +323,14 @@ final class MapTrainer {
             $0.anchorUpdates.removeAll()
             $0.resetRequested = true
         }
+    }
+
+    func requestRefinement(_ job: RefinementJob) {
+        pending.update { $0.refinement = job }
+    }
+
+    func selectRefinementVersion(refined: Bool, finished: @escaping (Bool) -> Void) {
+        pending.update { $0.comparison = (refined, finished) }
     }
 
     func requestExport(_ completion: @escaping (URL?) -> Void) {
@@ -863,7 +907,8 @@ final class MapTrainer {
                 return
             }
             // Drain the final exposures and pose corrections before publishing a frozen map.
-            if pending.get().inputs.isEmpty && pending.get().anchorUpdates.isEmpty {
+            let queued = pending.get()
+            if queued.inputs.isEmpty && (refinementComparison != nil || queued.anchorUpdates.isEmpty) {
                 waitForInflight()
                 let ready = editPause.update { edit -> (() -> Void)? in
                     guard let callback = edit?.onReady else { return nil }
@@ -878,19 +923,31 @@ final class MapTrainer {
         resolvePending(wait: false)
         easeDisplayDrift()
         settleDetail(wait: false)
-        if pendingResolve == nil && detailCB == nil { pollLoopResult() }
+        let mappingAtStart = mappingEnabled.get()
+        if mappingAtStart, refinementComparison != nil {
+            refinementComparison = nil
+            rebuildVoxels(voxelMin: max(0.001, settings.get().voxelMin))
+        }
+        // Keep both versions in the same coordinate system throughout comparison.
+        let comparing = refinementComparison != nil
+        if !comparing && pendingResolve == nil && detailCB == nil { pollLoopResult() }
         // a keyframe and an anchor correction both need an exact map.count (no append still in flight)
         let mapSettled = pendingResolve == nil && detailCB == nil
         let ingestInFlight = pendingResolve?.isIngest == true
-        let mappingAtStart = mappingEnabled.get()
         let work: StepWork = pending.update { w in
             let input: KeyframeInput? = (w.inputs.isEmpty || !mapSettled) ? nil : w.inputs.removeFirst()
             // Export a finished take only after its final queued keyframe has entered the map.
             let canExport = mappingAtStart || (input == nil && w.inputs.isEmpty && !ingestInFlight)
-            let anchors = mapSettled ? w.anchorUpdates : [:]
+            let canApplyAnchors = mapSettled && !comparing
+            let anchors = canApplyAnchors ? w.anchorUpdates : [:]
+            let canRefine = !mappingAtStart && input == nil && w.inputs.isEmpty && mapSettled
             let result = StepWork(input: input, anchorUpdates: anchors, reset: w.resetRequested,
-                                  export: canExport ? w.exportRequest : nil, dataset: canExport ? w.datasetRequest : nil, profile: w.profileRequest)
-            if mapSettled { w.anchorUpdates = [:] }
+                                  export: canExport ? w.exportRequest : nil, dataset: canExport ? w.datasetRequest : nil,
+                                  profile: w.profileRequest, refinement: canRefine ? w.refinement : nil,
+                                  comparison: w.comparison)
+            if canApplyAnchors { w.anchorUpdates = [:] }
+            if canRefine { w.refinement = nil }
+            w.comparison = nil
             w.resetRequested = false
             if canExport {
                 w.exportRequest = nil
@@ -901,6 +958,9 @@ final class MapTrainer {
         }
         if work.reset { performReset() }
         if !work.anchorUpdates.isEmpty { applyAnchorUpdates(work.anchorUpdates) }
+        if let request = work.comparison {
+            request.finished(selectRefinementVersion(refined: request.refined))
+        }
         if let completion = work.export { performExport(completion) }
         if let completion = work.dataset { performDatasetExport(completion) }
         if let completion = work.profile { completion(performProfile()) }
@@ -910,9 +970,13 @@ final class MapTrainer {
         }
 
         guard editPause.get() == nil else { return }
+        if let job = work.refinement {
+            job.completion(work.reset ? .cancelled : performRefinement(job))
+            return
+        }
         let cfg = settings.get()
         let mapping = mappingEnabled.get()
-        let refining = !mapping && !playgroundPaused.get() && cfg.refineWhenPaused && map.count > 0 && !keyframes.isEmpty
+        let refining = !mapping && !comparing && !playgroundPaused.get() && cfg.refineWhenPaused && map.count > 0 && !keyframes.isEmpty
         if statsBox.get().refining != refining {
             statsBox.update { $0.refining = refining }
         }
@@ -1601,19 +1665,129 @@ final class MapTrainer {
         return keyframes[Int.random(in: 0..<n)]
     }
 
+    // MARK: - scan refinement
+
+    private func performRefinement(_ job: RefinementJob) -> RefinementJob.Outcome {
+        guard !job.cancelled.get() else { return .cancelled }
+        waitForInflight()
+        guard !mappingEnabled.get(), refinementComparison == nil, keyframes.count >= 3, map.count > 0 else {
+            return .failed("Scan the scene from at least three viewpoints before refining it.")
+        }
+
+        statsBox.update { $0.refining = false }
+        let originalCount = map.count
+        let index = map.otherIndex
+        let bytes = originalCount * MemoryLayout<GaussianParams>.stride
+        let failure = RefinementJob.Outcome.failed("The scan couldn’t be refined. Try again when your device has cooled down.")
+        guard let copy = makeChainedCB("copy scan for refinement"), let blit = copy.makeBlitCommandEncoder() else { return failure }
+        blit.copy(from: map.currentParams, sourceOffset: 0, to: map.params[index], destinationOffset: 0, size: bytes)
+        blit.fill(buffer: map.adamM[index], range: 0..<bytes, value: 0)
+        blit.fill(buffer: map.adamV[index], range: 0..<bytes, value: 0)
+        blit.endEncoding()
+        commitChained(copy)
+        copy.waitUntilCompleted()
+        guard copy.status == .completed else { return failure }
+
+        var cfg = settings.get()
+        // The recorded poses and exposure are shared with the original. Only optimize the copied Gaussians.
+        cfg.poseRefine = false
+        cfg.freezeConverged = false
+        cfg.sparseTraining = false
+        cfg.detailSeeds = true
+        cfg.detailPlanar = true
+        cfg.detailVerifyViews = Int(SP_DETAIL_VIEWS)
+        cfg.detailMax = min(cfg.detailMax, 180)
+        cfg.lrPos *= 0.35
+        cfg.lrScale *= 0.5
+        cfg.lrRot *= 0.5
+        cfg.lrOpacity *= 0.5
+        var count = originalCount
+        var touchedVoxels = false
+        defer {
+            if touchedVoxels && refinementComparison == nil {
+                rebuildVoxels(voxelMin: max(0.001, cfg.voxelMin))
+            }
+        }
+
+        // Evenly sample the saved trajectory. Full-image passes bracket three high-resolution crop passes.
+        let viewCount = min(48, keyframes.count)
+        let views = (0..<viewCount).map { keyframes[$0 * (keyframes.count - 1) / (viewCount - 1)] }
+        let passes = 5
+        var step = 0
+        for pass in 0..<passes {
+            for keyframe in views {
+                guard !job.cancelled.get() && !stopFlag.get() else { return .cancelled }
+                let thermal = ProcessInfo.processInfo.thermalState
+                if thermal == .critical { return failure }
+                let useCrop = (1...3).contains(pass)
+                let addDetail = pass == 1 || pass == 2
+                let target = RefinementIteration(bufferIndex: index, count: count, step: step,
+                                                 keyframe: keyframe, useCrop: useCrop, addDetail: addDetail)
+                if addDetail { touchedVoxels = true }
+                guard let buffer = trainIteration(cfg, uniformSampling: true, refinement: target) else { return failure }
+                buffer.waitUntilCompleted()
+                guard buffer.status == .completed else { return failure }
+                if addDetail {
+                    // Each iteration zeroes this cursor, even when this frame has no high-resolution copy.
+                    count = max(count, min(map.capacity, Int(raster.counts.contents().load(
+                        fromByteOffset: Int(SP_COUNT_APPEND) * 4, as: UInt32.self))))
+                }
+                step += 1
+                job.progress.set(0.95 * Double(step) / Double(passes * viewCount))
+                if thermal == .serious { Thread.sleep(forTimeInterval: 0.025) }
+            }
+        }
+
+        guard !job.cancelled.get() && !stopFlag.get() else { return .cancelled }
+        guard let cleanup = makeChainedCB("refinement free-space cleanup"),
+              let enc = cleanup.makeComputeCommandEncoder() else { return failure }
+        cfg.carveFloaters = true
+        cfg.carveMinViolations = max(3, cfg.carveMinViolations)
+        let depthViewCount = min(Int(SP_CARVE_VIEWS), viewCount)
+        let depthViews = (0..<depthViewCount).map { views[$0 * (viewCount - 1) / (depthViewCount - 1)] }
+        _ = encodeCarveFloaters(enc, cfg, count: count, params: map.params[index], selectedViews: depthViews)
+        enc.endEncoding()
+        commitChained(cleanup)
+        cleanup.waitUntilCompleted()
+        guard cleanup.status == .completed else { return failure }
+        guard !job.cancelled.get() && !stopFlag.get() else { return .cancelled }
+
+        map.swapBuffers(newCount: count)
+        refinementComparison = RefinementComparison(originalCount: originalCount, refinedCount: count)
+        pruneDue = false
+        job.progress.set(1)
+        return .completed
+    }
+
+    private func selectRefinementVersion(refined: Bool) -> Bool {
+        guard var comparison = refinementComparison else { return false }
+        if refined != comparison.showingRefined {
+            map.swapBuffers(newCount: refined ? comparison.refinedCount : comparison.originalCount)
+            comparison.showingRefined = refined
+            refinementComparison = comparison
+        }
+        return comparison.showingRefined
+    }
+
     // MARK: - optimisation
 
-    private func trainIteration(_ cfg: SLAMSettings, uniformSampling: Bool, allowDetail: Bool = true) {
+    @discardableResult
+    private func trainIteration(_ cfg: SLAMSettings, uniformSampling: Bool, allowDetail: Bool = true,
+                                refinement: RefinementIteration? = nil) -> MTLCommandBuffer? {
         settleDetail(wait: false)
-        let kf = sampleKeyframe(uniform: uniformSampling, replayShare: cfg.kfReplayShare)
-        let n = map.count
-        guard n > 0, let cb = makeChainedCB("train"), let enc = cb.makeComputeCommandEncoder() else { return }
-        let slot = iteration % 4
+        let kf = refinement?.keyframe ?? sampleKeyframe(uniform: uniformSampling, replayShare: cfg.kfReplayShare)
+        let n = refinement?.count ?? map.count
+        guard n > 0, let cb = makeChainedCB(refinement == nil ? "train" : "refine scan"),
+              let enc = cb.makeComputeCommandEncoder() else { return nil }
+        let index = refinement?.bufferIndex ?? (1 - map.otherIndex)
+        let params = map.params[index], adamM = map.adamM[index], adamV = map.adamV[index]
+        let step = refinement?.step ?? iteration
+        let slot = step % 4
         applyCullSettings(cfg, to: raster)
         let W = raster.width, H = raster.height
-        let hrEligible = cfg.hrTraining && kf.hrY != nil && kf.hrC != nil &&
+        let hrEligible = (refinement != nil || cfg.hrTraining) && kf.hrY != nil && kf.hrC != nil &&
                          (kf.hrIntrinsics?.width ?? 0) >= W && (kf.hrIntrinsics?.height ?? 0) >= H
-        let trainCrop = hrEligible && Float.random(in: 0..<1) < cfg.hrShare
+        let trainCrop = hrEligible && (refinement?.useCrop ?? (Float.random(in: 0..<1) < cfg.hrShare))
         let ref = kf.refine.get()
         let pose = kf.pose
         var crop: (x0: Int, y0: Int, K: Intrinsics, hw: Int)?
@@ -1627,10 +1801,10 @@ final class MapTrainer {
         if cfg.randomBackground {
             cam.background = SIMD4<Float>(Float.random(in: 0...1), Float.random(in: 0...1), Float.random(in: 0...1), 0)
         }
-        let fullPass = crop != nil || !cfg.sparseTraining || iteration % max(1, cfg.sparseFullEvery) == 0
+        let fullPass = crop != nil || !cfg.sparseTraining || step % max(1, cfg.sparseFullEvery) == 0
         let mask: [UInt8]? = fullPass ? nil : sparseMask(kf, cfg)
         let activeShare = mask.map { m in Float(m.reduce(0) { $0 + Int($1) }) / Float(max(1, m.count)) } ?? 1
-        raster.encodeForward(enc, camera: cam, gaussians: map.currentParams, depth: crop == nil ? kf.depth : nil,
+        raster.encodeForward(enc, camera: cam, gaussians: params, depth: crop == nil ? kf.depth : nil,
                              cull: crop == nil && cfg.cullOccluded, mask: mask, texParams: map.currentTex)
         let useExposure = cfg.exposureComp
         let gain = useExposure ? ref.gain : SIMD3<Float>(repeating: 1)
@@ -1645,14 +1819,18 @@ final class MapTrainer {
                           noDepthColorWeight: cfg.noDepthColorWeight, background: cam.background, mask: mask,
                           crop: cropTarget, exposure: useExposure ? (gain, offset) : nil,
                           normDepth: cfg.normDepthLoss)
-        if crop == nil && iteration % 8 == 0 { raster.encodePreview(enc, keyframe: kf) }
+        if refinement == nil && crop == nil && step % 8 == 0 { raster.encodePreview(enc, keyframe: kf) }
 
         // v5 detail seeds on this crop's render (one pass in flight at a time; counted by settleDetail)
         var detailEncoded = false
+        let wantsDetail = refinement?.addDetail ?? ((kf.hrCrops + 1) % max(1, cfg.detailEvery) == 0)
+        if refinement?.addDetail == true {
+            ctx.encodeFill(enc, buffer: raster.counts, offset: Int(SP_COUNT_APPEND) * 4, value: UInt32(n), count: 1)
+        }
         if let c = crop, let target = cropTarget, cfg.detailSeeds, detailCB == nil, allowDetail,
-           pendingResolve == nil, n < map.capacity,
-           (kf.hrCrops + 1) % max(1, cfg.detailEvery) == 0 {
-            encodeDetail(enc, cfg, kf: kf, pose: pose, K: c.K, target: target, gain: gain, offset: offset, count: n)
+           pendingResolve == nil, n < map.capacity, wantsDetail {
+            encodeDetail(enc, cfg, kf: kf, pose: pose, K: c.K, target: target, gain: gain, offset: offset, count: n,
+                         bufferIndex: index, fillHoles: refinement != nil)
             detailEncoded = true
         }
 
@@ -1668,14 +1846,14 @@ final class MapTrainer {
             while wake < max(1, cfg.freezeWake) { wake <<= 1 }
             camB.useFreeze = 1
             camB.freezeWakeMask = UInt32(wake - 1)
-            camB.freezeIter = UInt32(truncatingIfNeeded: iteration)
+            camB.freezeIter = UInt32(truncatingIfNeeded: step)
         }
         if useExposure {
             camB.background = SIMD4<Float>(cam.background.x / gain.x, cam.background.y / gain.y, cam.background.z / gain.z, 0)
         }
         let poseOffset = slot * poseGroups * Int(SP_POSE_STRIDE) * 4
-        raster.encodeBackwardAndStep(enc, camera: camB, params: map.currentParams, adamM: map.currentM,
-                                     adamV: map.currentV, adam: ap,
+        raster.encodeBackwardAndStep(enc, camera: camB, params: params, adamM: adamM,
+                                     adamV: adamV, adam: ap,
                                      posePartials: refinePose ? (posePartials, poseOffset) : nil,
                                      mask: mask, texParams: map.currentTex, texM: map.currentTexM, texV: map.currentTexV)
         enc.endEncoding()
@@ -1707,13 +1885,14 @@ final class MapTrainer {
                         }
                         for c in 0..<cells.count where cnt[c] > 0 { cells[c] = sum[c] / cnt[c] }
                     }
-                } else {
+                } else if refinement == nil {
                     // remember where this keyframe still has error (trained tiles only)
                     kf.tileErr.update { stored in
                         if stored.count != errs.count { stored = [Float](repeating: -1, count: errs.count) }
                         for t in 0..<errs.count where mask == nil || mask![t] != 0 { stored[t] = errs[t] }
                     }
                 }
+                guard refinement == nil else { return }
                 if useExposure && !fixedExposure {
                     let g = rasterRef.exposureGradients(slot: slot)
                     kf.refine.update { $0.exposureStep(ga: g.ga, gb: g.gb) }
@@ -1771,6 +1950,7 @@ final class MapTrainer {
             }
         }
         commitChained(cb)
+        guard refinement == nil else { return cb }
         if detailEncoded { detailCB = cb }
         iteration += 1
         iterationsDone.set(iteration)
@@ -1779,6 +1959,7 @@ final class MapTrainer {
             kf.hrCrops += 1
             hrCropsTotal += 1
         }
+        return cb
     }
 
     /// v5: crop origin for a keyframe's HR copy, the centre drawn from its HR error grid (unknown cells first).
@@ -1805,7 +1986,7 @@ final class MapTrainer {
     /// v5: encodes detail_seeds on the current (crop) render; appends at counts[SP_COUNT_APPEND] from `count`.
     private func encodeDetail(_ enc: MTLComputeCommandEncoder, _ cfg: SLAMSettings, kf: Keyframe, pose: CameraPose,
                               K: Intrinsics, target: TrainingRasterizer.CropTarget, gain: SIMD3<Float>,
-                              offset: SIMD3<Float>, count n: Int) {
+                              offset: SIMD3<Float>, count n: Int, bufferIndex: Int, fillHoles: Bool) {
         ctx.encodeFill(enc, buffer: raster.counts, offset: Int(SP_COUNT_APPEND) * 4, value: UInt32(n), count: 1)
         ctx.encodeFill(enc, buffer: raster.counts, offset: Int(SP_COUNT_DETAIL) * 4, value: 0, count: 1)
         ctx.encodeFill(enc, buffer: raster.counts, offset: Int(SP_COUNT_DETAIL_REJECT) * 4, value: 0, count: 2)
@@ -1829,8 +2010,9 @@ final class MapTrainer {
         let o = min(max(cfg.detailOpacity, 0.02), 0.98)
         dp.opacityLogit = log(o / (1 - o))
         dp.block = 4
-        dp.maxSeeds = cfg.detailMax
+        dp.maxSeeds = min(cfg.detailMax, UInt32(map.capacity - n))
         dp.capacity = UInt32(map.capacity)
+        dp.fillHoles = fillHoles ? 1 : 0
         dp.ownerIndex = UInt32(kf.id)
         dp.voxelMask = UInt32(voxelEntries - 1)
         dp.minDepth = cfg.minDepth
@@ -1862,9 +2044,9 @@ final class MapTrainer {
         dp.viewDepthScale = target.depthScale
         enc.setBuffer(raster.outColor, offset: 0, index: 0)
         enc.setBuffer(raster.outDepth, offset: 0, index: 1)
-        enc.setBuffer(map.currentParams, offset: 0, index: 2)
-        enc.setBuffer(map.currentM, offset: 0, index: 3)
-        enc.setBuffer(map.currentV, offset: 0, index: 4)
+        enc.setBuffer(map.params[bufferIndex], offset: 0, index: 2)
+        enc.setBuffer(map.adamM[bufferIndex], offset: 0, index: 3)
+        enc.setBuffer(map.adamV[bufferIndex], offset: 0, index: 4)
         enc.setBuffer(raster.counts, offset: 0, index: 5)
         enc.setBytes(&dp, length: MemoryLayout<DetailParams>.stride, index: 6)
         enc.setBuffer(voxelTable, offset: 0, index: 7)
@@ -1985,7 +2167,7 @@ final class MapTrainer {
         }
         let kept = resolvedCount(SP_COUNT_KEEP)
         if kept <= n {
-            map.swapAfterCompaction(newCount: kept)
+            map.swapBuffers(newCount: kept)
             rebuildVoxels(voxelMin: max(0.001, cfg.voxelMin))
         }
     }
@@ -2056,15 +2238,19 @@ final class MapTrainer {
         return true
     }
 
-    private func encodeCarveFloaters(_ enc: MTLComputeCommandEncoder, _ cfg: SLAMSettings, count n: Int) -> Bool {
+    private func encodeCarveFloaters(_ enc: MTLComputeCommandEncoder, _ cfg: SLAMSettings, count n: Int,
+                                     params: MTLBuffer? = nil, selectedViews: [Keyframe]? = nil) -> Bool {
         let maxViews = Int(SP_CARVE_VIEWS)
         let want = min(max(cfg.carveViews, 2), maxViews)
         guard cfg.carveFloaters, n > 0, keyframes.count >= 2 else { return false }
-        let newest = min(keyframes.count, max(1, want / 2))
-        var views = Array(keyframes.suffix(newest))
-        var pool = Array(keyframes.dropLast(newest))
-        pool.shuffle()
-        views.append(contentsOf: pool.prefix(max(0, want - views.count)))
+        let views: [Keyframe]
+        if let selectedViews {
+            views = selectedViews
+        } else {
+            let newest = min(keyframes.count, max(1, want / 2))
+            let pool = keyframes.dropLast(newest).shuffled()
+            views = Array(keyframes.suffix(newest)) + Array(pool.prefix(max(0, want - newest)))
+        }
         var cp = CarveParams()
         var r0 = [SIMD4<Float>](), r1 = [SIMD4<Float>](), r2 = [SIMD4<Float>](), kk = [SIMD4<Float>]()
         for kf in views {
@@ -2085,7 +2271,7 @@ final class MapTrainer {
         ctx.encodeFill(enc, buffer: raster.counts, offset: Int(SP_COUNT_CARVED) * 4, value: 0, count: 1)
         var textures: [MTLTexture?] = views.map { $0.depth }
         while textures.count < maxViews { textures.append(views[0].depth) }
-        enc.setBuffer(map.currentParams, offset: 0, index: 0)
+        enc.setBuffer(params ?? map.currentParams, offset: 0, index: 0)
         enc.setBytes(&cp, length: MemoryLayout<CarveParams>.stride, index: 1)
         enc.setBuffer(raster.counts, offset: 0, index: 2)
         enc.setTextures(textures, range: 0..<maxViews)
@@ -2689,6 +2875,7 @@ final class MapTrainer {
 
     private func performReset() {
         waitForInflight()
+        refinementComparison = nil
         pruneDue = false
         for k in keyframes { kfTextures.recycle(k) }
         keyframes.removeAll()
@@ -2753,11 +2940,12 @@ final class MapTrainer {
     private func performExport(_ completion: @escaping (URL?) -> Void) {
         waitForInflight()
         let gaussians = map.copyParameters()
+        let version = refinementComparison.map { $0.showingRefined ? "_refined" : "_original" } ?? ""
         DispatchQueue.global(qos: .userInitiated).async {
             let fmt = DateFormatter()
             fmt.dateFormat = "yyyyMMdd_HHmmss"
             let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            let url = docs.appendingPathComponent("SplatSLAM_\(fmt.string(from: Date())).ply")
+            let url = docs.appendingPathComponent("SplatSLAM_\(fmt.string(from: Date()))\(version).ply")
             do {
                 try PLYExporter.write(gaussians, to: url)
                 completion(url)

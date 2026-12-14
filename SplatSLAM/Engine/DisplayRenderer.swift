@@ -148,6 +148,7 @@ final class DisplayRenderer: NSObject, MTKViewDelegate {
         var rendering: SIMD4<Float>
         var particleHighlights: Bool
         var count: Int
+        var version: Int
     }
     private var lastReview: ReviewFrame?
     private var reviewChangedAt: Double = 0
@@ -342,12 +343,13 @@ final class DisplayRenderer: NSObject, MTKViewDelegate {
             !viewState.playingOrbit && !(viewState.showParticles && !viewState.reduceMotion) &&
             !cfg.refineWhenPaused {
             let orbit = viewState.orbit
+            let scene = map.versionedSnapshot()
             let review = ReviewFrame(mode: viewState.mode, size: view.drawableSize, target: orbit.target,
                                      angles: SIMD4(orbit.yaw, orbit.pitch, orbit.roll, orbit.distance),
                                      lens: SIMD3(orbit.principal.x, orbit.principal.y, orbit.fovY),
                                      rendering: SIMD4(cfg.displayScale, cfg.depthRangeMin, cfg.depthRangeMax,
                                                       cfg.useSurfelTex ? 1 : 0),
-                                     particleHighlights: viewState.showParticles, count: map.count)
+                                     particleHighlights: viewState.showParticles, count: scene.count, version: scene.version)
             if review != lastReview { reviewChangedAt = now }
             lastReview = review
             if now - reviewChangedAt >= 0.30 && now - reviewSubmittedAt < 0.25 {
